@@ -1,0 +1,83 @@
+<%- include("partials/header.ejs") %>
+
+<main class="page-container">
+  <% if (!recipe) { %>
+    <div class="hero-section">
+      <h2>Recipe not found</h2>
+      <p>The recipe you requested could not be found.</p>
+      <a class="btn" href="/browse">Back to Recipes</a>
+    </div>
+  <% } else { %>
+    <article class="recipe-layout">
+      <div class="recipe-hero">
+        <% if (recipe.main_image) { %>
+          <img src="/uploads/<%= recipe.main_image %>" alt="<%= recipe.title %>" loading="eager">
+        <% } %>
+
+        <div class="recipe-body">
+          <h1><%= recipe.title %></h1>
+          <p class="recipe-description"><%= recipe.description %></p>
+
+          <div class="recipe-meta">
+            <div><strong>Prep</strong><br><%= recipe.prep_time %> mins</div>
+            <div><strong>Cook</strong><br><%= recipe.cook_time %> mins</div>
+            <div><strong>Servings</strong><br><%= recipe.servings %></div>
+          </div>
+
+          <% if (recipe.extra_images && recipe.extra_images.length) { %>
+            <section class="recipe-section">
+              <h2>More Photos</h2>
+              <div class="extra-images">
+                <% recipe.extra_images.forEach(img => { %>
+                  <img src="/uploads/<%= img %>" alt="Additional photo of <%= recipe.title %>" loading="lazy">
+                <% }) %>
+              </div>
+            </section>
+          <% } %>
+
+          <section class="recipe-section">
+            <h2>Ingredients</h2>
+            <ul>
+              <% recipe.ingredients.forEach(i => { %><li><%= i %></li><% }) %>
+            </ul>
+          </section>
+
+          <section class="recipe-section">
+            <h2>Method</h2>
+            <ol>
+              <% recipe.steps.forEach(s => { %><li><%= s %></li><% }) %>
+            </ol>
+          </section>
+
+          <% if (recipe.tags && recipe.tags.length) { %>
+            <section class="recipe-section">
+              <h2>Tags</h2>
+              <p><%= recipe.tags.join(", ") %></p>
+            </section>
+          <% } %>
+
+          <% if (recipe.video_url) { %>
+            <section class="recipe-section">
+              <h2>Video</h2>
+              <div class="ratio ratio-16x9">
+                <iframe src="<%= recipe.video_url.replace('watch?v=', 'embed/') %>" title="Recipe video" loading="lazy" allowfullscreen></iframe>
+              </div>
+            </section>
+          <% } %>
+
+          <% if (session.user && session.user.id === recipe.user_id) { %>
+            <div class="recipe-actions">
+              <a href="/recipe/<%= recipe.recipe_id %>/edit" class="btn">Edit Recipe</a>
+              <form action="/recipe/<%= recipe.recipe_id %>/delete" method="POST">
+                <input type="hidden" name="_csrf" value="<%= csrfToken %>">
+                <button type="submit" class="btn btn-danger">Delete Recipe</button>
+              </form>
+            </div>
+          <% } %>
+        </div>
+      </div>
+    </article>
+  <% } %>
+</main>
+
+<%- include("partials/footer.ejs") %>

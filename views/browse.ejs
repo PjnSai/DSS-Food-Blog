@@ -1,0 +1,38 @@
+<%- include("partials/header.ejs") %>
+
+<main class="page-container">
+  <div class="page-header">
+    <h1>Browse Recipes</h1>
+    <p>Search the collection and find your next meal.</p>
+  </div>
+
+  <form action="/browse" method="GET" class="search-panel">
+    <label class="visually-hidden" for="recipe-search">Search recipes</label>
+    <input id="recipe-search" type="search" name="q" placeholder="Search recipes..." value="<%= searchTerm || '' %>">
+    <button class="btn" type="submit">Search</button>
+  </form>
+
+  <% if (recipes && recipes.length) { %>
+    <div class="recipe-grid">
+      <% recipes.forEach(recipe => { %>
+        <article class="recipe-card">
+          <a href="/recipe/<%= recipe.recipe_id %>">
+            <% if (recipe.main_image) { %>
+              <img src="/uploads/<%= recipe.main_image %>" alt="<%= recipe.title %>" loading="lazy">
+            <% } %>
+            <div class="recipe-card-body">
+              <h2><%= recipe.title %></h2>
+            </div>
+          </a>
+        </article>
+      <% }) %>
+    </div>
+  <% } else { %>
+    <div class="hero-section">
+      <h2>No recipes found</h2>
+      <p>Try a different search term.</p>
+    </div>
+  <% } %>
+</main>
+
+<%- include("partials/footer.ejs") %>

@@ -1,0 +1,32 @@
+<%- include("partials/header.ejs") %>
+
+<main class="page-container">
+  <section class="profile-header">
+    <h1><%= user.first_name %> <%= user.last_name %></h1>
+    <p>Recipes shared by this contributor.</p>
+  </section>
+
+  <% if (recipes && recipes.length) { %>
+    <div class="recipe-grid">
+      <% recipes.forEach(recipe => { %>
+        <article class="recipe-card">
+          <a href="/recipe/<%= recipe.recipe_id %>">
+            <% if (recipe.main_image) { %>
+              <img src="/uploads/<%= recipe.main_image %>" alt="<%= recipe.title %>" loading="lazy">
+            <% } %>
+            <div class="recipe-card-body">
+              <h2><%= recipe.title %></h2>
+            </div>
+          </a>
+        </article>
+      <% }) %>
+    </div>
+  <% } else { %>
+    <div class="hero-section">
+      <h2>No recipes yet</h2>
+      <p>This contributor has not shared any recipes.</p>
+    </div>
+  <% } %>
+</main>
+
+<%- include("partials/footer.ejs") %>

@@ -1,0 +1,51 @@
+<%- include("partials/header.ejs") %>
+
+<main class="container home-container">
+  <div class="left">
+    <img src="/images/linus-mimietz-O3ISKgWmzPo-unsplash.jpg" alt="Freshly prepared food" loading="lazy">
+  </div>
+
+  <section class="custom-carousel-wrapper" aria-label="Featured recipes">
+    <div class="home-copy">
+      <h1>Discover something delicious</h1>
+      <p>Browse recipes, find inspiration and share your own favourites with the community.</p>
+    </div>
+
+    <% if (featuredRecipes && featuredRecipes.length) { %>
+      <div id="featuredCarousel" class="carousel slide" data-bs-ride="carousel">
+        <div class="carousel-inner">
+          <% featuredRecipes.forEach((recipe, index) => { %>
+            <div class="carousel-item <%= index === 0 ? 'active' : '' %>">
+              <img src="/uploads/<%= recipe.main_image %>" class="d-block w-100" alt="<%= recipe.title %>" loading="<%= index === 0 ? 'eager' : 'lazy' %>">
+              <div class="carousel-caption d-block">
+                <h5><%= recipe.title %></h5>
+                <p><%= recipe.description %></p>
+                <a class="btn btn-primary" href="/recipe/<%= recipe.recipe_id %>">View Recipe</a>
+              </div>
+            </div>
+          <% }); %>
+        </div>
+        <% if (featuredRecipes.length > 1) { %>
+          <button class="carousel-control-prev" type="button" data-bs-target="#featuredCarousel" data-bs-slide="prev" aria-label="Previous recipe">
+            <span class="carousel-control-prev-icon" aria-hidden="true"></span>
+          </button>
+          <button class="carousel-control-next" type="button" data-bs-target="#featuredCarousel" data-bs-slide="next" aria-label="Next recipe">
+            <span class="carousel-control-next-icon" aria-hidden="true"></span>
+          </button>
+        <% } %>
+      </div>
+    <% } else { %>
+      <div class="hero-section">
+        <h2>Recipes are on the way</h2>
+        <p>Check back soon for new dishes and ideas.</p>
+        <a class="btn btn-big" href="/browse">Browse Recipes</a>
+      </div>
+    <% } %>
+  </section>
+
+  <div class="right">
+    <img src="/images/marisol-benitez-QvkAQTNj4zk-unsplash.jpg" alt="Prepared dish" loading="lazy">
+  </div>
+</main>
+
+<%- include("partials/footer.ejs") %>
