@@ -10,6 +10,7 @@ import { encryptInfo, encrypt, decryptInfo, hashPassword, verifyPassword, sealDi
 import { logOtpAction } from "../utils/logOtpAction.js";
 import { sendPasswordResetEmail, sendOtpEmail } from "../utils/mailerService.js";
 import { createRateLimiter } from "../middleware/rateLimit.js";
+import { logSecurityEvent } from "../utils/securityLog.js";
 
 
 const router = express.Router();
@@ -28,13 +29,14 @@ class LoginError extends Error {}
 const MIN_LOGIN_FAILURE_MS = 800;
 
 // Counts recent failed OTP attempts (from the audit table) and locks the account at the limit.
-async function lockOnRepeatedOtpFailures(userId) {
+async function lockOnRepeatedOtpFailures(userId, req) {
   const result = await db.query(
     "SELECT COUNT(*) AS failures FROM otp_logs WHERE user_id = $1 AND action = 'failed' AND created_at > NOW() - INTERVAL '24 hours'",
     [userId]
   );
   if (Number(result.rows[0].failures) >= MAX_OTP_FAILURES_24H) {
     await db.query("UPDATE users SET is_locked = true WHERE user_id = $1", [userId]);
+    await logSecurityEvent(db, "otp_account_locked", req, userId);
     return true;
   }
   return false;
@@ -191,7 +193,7 @@ router.post("/login", loginLimiter, async (req, res) => {
         req.session.otpAttempts = (req.session.otpAttempts || 0) + 1;
         await logOtpAction(db, user.user_id, "failed", req);
         await delay(500);
-        if (await lockOnRepeatedOtpFailures(user.user_id)) {
+        if (await lockOnRepeatedOtpFailures(user.user_id, req)) {
           await db.query("DELETE FROM otps WHERE user_id = $1", [user.user_id]);
           delete req.session.pendingUser;
           delete req.session.otpAttempts;
@@ -211,7 +213,7 @@ router.post("/login", loginLimiter, async (req, res) => {
         req.session.otpAttempts = (req.session.otpAttempts || 0) + 1;
         await logOtpAction(db, user.user_id, "failed", req);
         await delay(500);
-        if (await lockOnRepeatedOtpFailures(user.user_id)) {
+        if (await lockOnRepeatedOtpFailures(user.user_id, req)) {
           await db.query("DELETE FROM otps WHERE user_id = $1", [user.user_id]);
           delete req.session.pendingUser;
           delete req.session.otpAttempts;
@@ -283,6 +285,7 @@ router.post("/login", loginLimiter, async (req, res) => {
 
     if (!matchedUser) {
         await verifyPassword(password, await getDummyHash());
+        await logSecurityEvent(db, "login_unknown_email", req);
         throw new LoginError(LOGIN_FAILED);
     }
 
@@ -298,6 +301,7 @@ router.post("/login", loginLimiter, async (req, res) => {
     if (failedAttempts >= LOCKOUT_THRESHOLD) {
       const delayMs = Math.min(2000 * 2 ** (failedAttempts - LOCKOUT_THRESHOLD), MAX_DELAY_MS);
       if (nowMs - lastFailedMs < delayMs) {
+        await logSecurityEvent(db, "login_throttled", req, user.user_id);
         throw new LoginError(LOGIN_FAILED);
       }
     }
@@ -308,12 +312,14 @@ router.post("/login", loginLimiter, async (req, res) => {
         "UPDATE users SET failed_attempts = $1, last_failed = NOW() WHERE user_id = $2",
         [failedAttempts + 1, user.user_id]
       );
+      await logSecurityEvent(db, "login_failed", req, user.user_id);
       throw new LoginError(LOGIN_FAILED);
     }
 
     // Only someone who knows the correct password gets to see that the account is
     // locked, so this message cannot be used to find out which emails have accounts.
     if (user.is_locked) {
+      await logSecurityEvent(db, "login_locked_account", req, user.user_id);
       throw new LoginError(ACCOUNT_LOCKED);
     }
 
@@ -623,6 +629,7 @@ router.post("/reset-password/:token", async (req, res) => {
         [String(updateResult.rows[0].user_id)]
       );
       await client.query("COMMIT");
+      await logSecurityEvent(db, "password_reset_completed", req, updateResult.rows[0].user_id);
     } catch (err) {
       await client.query("ROLLBACK");
       throw err;

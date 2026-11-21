@@ -59,7 +59,25 @@ CREATE TABLE otp_logs (
 );
 
 
+-- Security event log: failed logins, lockouts, throttling, password resets, rejected
+-- CSRF requests. No emails, passwords or codes are stored. (CREATE ... IF NOT EXISTS so
+-- it can also be run on a database that already has the other tables.)
+CREATE TABLE IF NOT EXISTS security_events (
+  event_id SERIAL PRIMARY KEY,
+  user_id INTEGER REFERENCES users(user_id) ON DELETE SET NULL,
+  event_type VARCHAR(40) NOT NULL,
+  ip_address VARCHAR(45),
+  user_agent VARCHAR(300),
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+
 --------------------------------------------------------------
+-- Security events in the last 24h, most frequent first
+SELECT event_type, COUNT(*) FROM security_events
+WHERE created_at > NOW() - INTERVAL '24 hours'
+GROUP BY event_type ORDER BY COUNT(*) DESC;
+
 -- OTP failures in the last 24h
 SELECT * FROM otp_logs
 WHERE action = 'failed'

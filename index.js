@@ -12,6 +12,8 @@ import helmet from "helmet";
 import { validateSession } from "./middleware/sessionIntegrity.js";
 import { csrfProtection } from "./middleware/csrf.js";
 import { openDisplayName } from "./utils/crypto.js";
+import { createRateLimiter } from "./middleware/rateLimit.js";
+import { logSecurityEvent } from "./utils/securityLog.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -79,6 +81,18 @@ app.use(express.static("public", {
   dotfiles: "ignore",
   index: false
 }));
+
+// Denial of service: a general per-IP limit on every page request. It sits after the
+// static files so loading a page's CSS and images does not use it up. Login, signup,
+// search and recipe writes also have tighter limits of their own.
+app.use(createRateLimiter({ windowMs: 60 * 1000, max: 300 }));
+
+// Pages are generated per user, so browsers and proxies must not keep copies. Without
+// this, the Back button after logging out can show a logged-in page from the cache.
+app.use((req, res, next) => {
+  res.set("Cache-Control", "no-store");
+  next();
+});
 
 const uploadDir = path.join(__dirname, "public", "uploads");
 if (!fs.existsSync(uploadDir)) {
@@ -151,6 +165,7 @@ app.use("/", authRoutes);
 
 app.use((err, req, res, next) => {
   if (err.code === "EBADCSRFTOKEN") {
+    logSecurityEvent(db, "csrf_rejected", req, req.session?.user?.id ?? null);
     return res.status(403).send("CSRF token invalid or expired.");
   }
 
@@ -163,9 +178,14 @@ app.use((err, req, res, next) => {
 });
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
-  app.listen(PORT, () => {
+  const server = app.listen(PORT, () => {
     console.log(`Listening on port ${PORT}`);
   });
+  // Slow-request (Slowloris-style) protection: connections that dribble headers or a body
+  // for too long are closed instead of holding a socket open.
+  server.headersTimeout = 15 * 1000;
+  server.requestTimeout = 60 * 1000;
+  server.keepAliveTimeout = 5 * 1000;
 }
 
 export default app;

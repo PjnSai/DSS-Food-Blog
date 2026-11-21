@@ -21,6 +21,8 @@ import { isPwned } from '../utils/checkPwnedPassword.js';
 import { escapeHTML } from '../utils/sanitize.js';
 import { validateSignupInput, isValidPassword, validateVideoUrl } from '../utils/validation.js';
 import { csrfProtection } from '../middleware/csrf.js';
+import { createRateLimiter } from '../middleware/rateLimit.js';
+import { logSecurityEvent } from '../utils/securityLog.js';
 
 describe('Security Features Tests', function() {
   /********************************************
@@ -188,8 +190,8 @@ describe('Security Features Tests', function() {
         const password = 'StrongP@ssw0rd';
         const hash = await hashPassword(password);
         
-        // Hash should be a bcrypt hash
-        expect(hash).to.match(/^\$2[aby]\$\d+\$/);
+        // Hash should be a labelled bcrypt hash
+        expect(hash).to.match(/^v2:\$2[aby]\$\d+\$/);
         
         // Length should be consistent with bcrypt
         expect(hash.length).to.be.above(50);
@@ -210,6 +212,30 @@ describe('Security Features Tests', function() {
         const result = await verifyPassword(wrongPassword, hash);
         
         expect(result).to.be.false;
+      });
+
+      it('should not ignore characters after the 72nd byte', async function() {
+        const long = 'A1b'.repeat(30); // 90 characters
+        const hash = await hashPassword(long);
+        expect(await verifyPassword(long, hash)).to.be.true;
+        expect(await verifyPassword(long.slice(0, 80) + 'X', hash)).to.be.false;
+      });
+
+      it('should depend on the pepper', async function() {
+        const hash = await hashPassword('StrongP@ssw0rd');
+        const original = process.env.PEPPER;
+        process.env.PEPPER = 'a-different-pepper-value';
+        try {
+          expect(await verifyPassword('StrongP@ssw0rd', hash)).to.be.false;
+        } finally {
+          process.env.PEPPER = original;
+        }
+      });
+
+      it('should still verify hashes made before the v2 scheme', async function() {
+        const legacy = await bcrypt.hash('StrongP@ssw0rd' + process.env.PEPPER, 10);
+        expect(await verifyPassword('StrongP@ssw0rd', legacy)).to.be.true;
+        expect(await verifyPassword('WrongP@ssw0rd', legacy)).to.be.false;
       });
     });
     
@@ -433,6 +459,74 @@ describe('Security Features Tests', function() {
     it('should reject YouTube pages that are not a video and malformed IDs', function() {
       expect(() => validateVideoUrl('https://www.youtube.com/redirect?q=https://evil.example')).to.throw();
       expect(() => validateVideoUrl('https://www.youtube.com/watch?v="><script>alert(1)</script>')).to.throw();
+    });
+  });
+
+  describe('Security event log', function() {
+    const req = { ip: '203.0.113.9', get: () => 'Test-Agent' };
+
+    it('should store the event type, user, IP and User-Agent', async function() {
+      const db = { query: sinon.stub().resolves() };
+      await logSecurityEvent(db, 'login_failed', req, 7);
+      const [sql, values] = db.query.firstCall.args;
+      expect(sql).to.match(/INSERT INTO security_events/);
+      expect(values).to.deep.equal([7, 'login_failed', '203.0.113.9', 'Test-Agent']);
+    });
+
+    it('should accept events with no known user', async function() {
+      const db = { query: sinon.stub().resolves() };
+      await logSecurityEvent(db, 'login_unknown_email', req);
+      expect(db.query.firstCall.args[1][0]).to.equal(null);
+    });
+
+    it('should never throw when the database write fails', async function() {
+      const db = { query: sinon.stub().rejects(new Error('no such table')) };
+      const logged = sinon.stub(console, 'error');
+      try {
+        await logSecurityEvent(db, 'login_failed', req, 1);
+      } finally {
+        logged.restore();
+      }
+    });
+  });
+
+  describe('Rate limiter (denial of service)', function() {
+    const makeRes = () => {
+      const res = { headers: {}, statusCode: 200 };
+      res.set = (name, value) => { res.headers[name] = value; return res; };
+      res.status = (code) => { res.statusCode = code; return res; };
+      res.send = sinon.spy();
+      return res;
+    };
+    const hit = (limiter, ip) => {
+      const res = makeRes();
+      const next = sinon.spy();
+      limiter({ ip }, res, next);
+      return { res, allowed: next.calledOnce };
+    };
+
+    it('should allow requests up to the limit and then answer 429 with Retry-After', function() {
+      const limiter = createRateLimiter({ windowMs: 1000, max: 3 });
+      expect([1, 2, 3].map(() => hit(limiter, '1.1.1.1').allowed)).to.deep.equal([true, true, true]);
+      const blocked = hit(limiter, '1.1.1.1');
+      expect(blocked.allowed).to.be.false;
+      expect(blocked.res.statusCode).to.equal(429);
+      expect(blocked.res.headers).to.have.property('Retry-After');
+    });
+
+    it('should count each client address separately', function() {
+      const limiter = createRateLimiter({ windowMs: 1000, max: 1 });
+      expect(hit(limiter, '1.1.1.1').allowed).to.be.true;
+      expect(hit(limiter, '1.1.1.1').allowed).to.be.false;
+      expect(hit(limiter, '2.2.2.2').allowed).to.be.true;
+    });
+
+    it('should allow requests again after the window has passed', async function() {
+      const limiter = createRateLimiter({ windowMs: 50, max: 1 });
+      expect(hit(limiter, '1.1.1.1').allowed).to.be.true;
+      expect(hit(limiter, '1.1.1.1').allowed).to.be.false;
+      await new Promise((resolve) => setTimeout(resolve, 70));
+      expect(hit(limiter, '1.1.1.1').allowed).to.be.true;
     });
   });
 

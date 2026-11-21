@@ -9,6 +9,7 @@ import crypto from "node:crypto";
 import { decryptInfo } from "../utils/crypto.js";
 import { validateRecipeInput, validateVideoUrl } from "../utils/validation.js";
 import { csrfProtection } from "../middleware/csrf.js";
+import { createRateLimiter } from "../middleware/rateLimit.js";
 
 // Checks if encryption key exists
 if (!process.env.ENCRYPTION_KEY) {
@@ -142,6 +143,12 @@ const uploadAndValidateCsrf = (req, res, next) => {
 
 const router = express.Router();
 
+// Per-IP limits (denial of service). Search runs a database query for each request, and
+// recipe writes can carry up to ~55 MB of images, so both are limited more tightly than
+// the general limit in index.js.
+const searchLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 60 });
+const writeLimiter = createRateLimiter({ windowMs: 60 * 60 * 1000, max: 30 });
+
 // Default Route
 router.get("/", async (req, res) => {
   try {
@@ -171,6 +178,7 @@ router.get("/submit", ensureAuthenticated, (req, res) => {
 router.post(
   "/submit-recipe",
   ensureAuthenticated,
+  writeLimiter,
   uploadAndValidateCsrf,
   async (req, res) => {
     try {
@@ -293,6 +301,7 @@ router.get("/recipe/:id/edit", ensureAuthenticated, async (req, res) => {
 router.post(
   "/recipe/:id/edit",
   ensureAuthenticated,
+  writeLimiter,
   uploadAndValidateCsrf,
   async (req, res) => {
     try {
@@ -408,7 +417,7 @@ router.post(
 );
 
 // Delete recipe if user is authenticated and the owner of said recipe.
-router.post("/recipe/:id/delete", ensureAuthenticated, async (req, res) => {
+router.post("/recipe/:id/delete", ensureAuthenticated, writeLimiter, async (req, res) => {
   try {
     const result = await db.query(
       "SELECT * FROM recipes WHERE recipe_id = $1",
@@ -431,7 +440,7 @@ router.post("/recipe/:id/delete", ensureAuthenticated, async (req, res) => {
 });
 
 // Display recipes and allow search of recipes
-router.get("/browse", async (req, res) => {
+router.get("/browse", searchLimiter, async (req, res) => {
   try {
     // Only a plain string is accepted, trimmed and capped. LIKE wildcards typed by the
     // user are escaped so they match literally. The value is still passed as a bound

@@ -10,6 +10,12 @@ export const db = new Pool({
     database: process.env.DB_NAME,
     password: process.env.DB_PASSWORD,
     port: process.env.DB_PORT,
+    // Denial of service: do not wait forever for a free connection, and cancel any query
+    // that runs for more than 10 seconds so one slow request cannot hold the pool.
+    max: 10,
+    connectionTimeoutMillis: 5000,
+    idleTimeoutMillis: 30000,
+    statement_timeout: 10000,
 })
 
 export const connectDB = () => {

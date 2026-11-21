@@ -57,14 +57,27 @@ export function decrypt(ciphertext, key) {
 }
 // ------------------------------------------------------------------------------------------ //
 
-// Hash Password + Salt + Pepper
-export async function hashPassword(password) {
-    return bcrypt.hash(password + (process.env.PEPPER || ""), 10);
-    
+// Password hashing: bcrypt (which adds a random salt to every hash) plus a secret pepper.
+// bcrypt only reads the first 72 bytes of its input, so adding the pepper to the end of a
+// long password would silently drop the pepper. Instead the password is first run through
+// HMAC-SHA-256 keyed with the pepper, which turns any length into a fixed 44 characters,
+// and that value is what bcrypt hashes. New hashes are labelled "v2:"; hashes made before
+// this change have no label and are still checked the old way, so existing accounts work.
+const HASH_VERSION = "v2:";
+
+function prehash(password) {
+    return crypto.createHmac("sha256", process.env.PEPPER || "").update(password).digest("base64");
 }
 
-// Compare Password input + pepper with hashed password
+export async function hashPassword(password) {
+    return HASH_VERSION + await bcrypt.hash(prehash(password), 10);
+}
+
 export async function verifyPassword(input, hash) {
+    if (hash.startsWith(HASH_VERSION)) {
+        return bcrypt.compare(prehash(input), hash.slice(HASH_VERSION.length));
+    }
+    // Hash created before the "v2:" scheme
     return bcrypt.compare(input + (process.env.PEPPER || ""), hash);
 }
 
