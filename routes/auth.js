@@ -10,15 +10,20 @@ import { encryptInfo, encrypt, decryptInfo, hashPassword, verifyPassword, sealDi
 import { logOtpAction } from "../utils/logOtpAction.js";
 import { sendPasswordResetEmail, sendOtpEmail } from "../utils/mailerService.js";
 import { createRateLimiter } from "../middleware/rateLimit.js";
+import { RATE_LIMITS, ACCOUNT_LIMITS, MIN_RESPONSE_MS } from "../config/securityLimits.js";
 import { logSecurityEvent } from "../utils/securityLog.js";
+import { lockOnRepeatedOtpFailures } from "../utils/otpLock.js";
+import { recentPasswordFailures, isPasswordThrottled, resetEmailRecentlySent, checkOtpResend } from "../utils/throttle.js";
 
 
 const router = express.Router();
 
 // Per-IP limits slow password guessing, OTP guessing, bulk account probing and email abuse.
-const loginLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 20 });
-const signupLimiter = createRateLimiter({ windowMs: 60 * 60 * 1000, max: 10 });
-const forgotLimiter = createRateLimiter({ windowMs: 60 * 60 * 1000, max: 10 });
+// All values live in config/securityLimits.js.
+const loginLimiter = createRateLimiter(RATE_LIMITS.login);
+const signupLimiter = createRateLimiter(RATE_LIMITS.signup);
+const forgotLimiter = createRateLimiter(RATE_LIMITS.forgotPassword);
+const resetLimiter = createRateLimiter(RATE_LIMITS.resetPassword);
 
 // Every login failure shows this same text, so the response never reveals whether an
 // account exists, is locked, or is being throttled (account enumeration).
@@ -26,39 +31,19 @@ const LOGIN_FAILED = "Login failed; invalid email or password. If you have forgo
 class LoginError extends Error {}
 // Every failed login takes at least this long in total (unknown email, wrong password,
 // locked or throttled account), so response time reveals nothing about the account.
-const MIN_LOGIN_FAILURE_MS = 800;
+const MIN_LOGIN_FAILURE_MS = MIN_RESPONSE_MS.loginFailure;
 
-// Counts recent failed OTP attempts (from the audit table) and locks the account at the limit.
-async function lockOnRepeatedOtpFailures(userId, req) {
-  const result = await db.query(
-    "SELECT COUNT(*) AS failures FROM otp_logs WHERE user_id = $1 AND action = 'failed' AND created_at > NOW() - INTERVAL '24 hours'",
-    [userId]
-  );
-  if (Number(result.rows[0].failures) >= MAX_OTP_FAILURES_24H) {
-    await db.query("UPDATE users SET is_locked = true WHERE user_id = $1", [userId]);
-    await logSecurityEvent(db, "otp_account_locked", req, userId);
-    return true;
-  }
-  return false;
-}
 // Used to spend the same bcrypt time when the email is unknown.
 let dummyHashPromise;
 const getDummyHash = () => (dummyHashPromise ||= hashPassword("not-a-real-password"));
 
 
-const OBSERVATION_WINDOW_MS = 120 * 60 * 1000;  // 120 minutes
-// Wrong passwords: after LOCKOUT_THRESHOLD failures each further attempt must wait
-// 2s, 4s, 8s... up to MAX_DELAY_MS. This slows guessing without letting a stranger
-// lock the real owner out for long.
-const LOCKOUT_THRESHOLD = 3;
-const MAX_DELAY_MS = 5 * 60 * 1000;
-// Wrong one-time codes mean the password was already correct (it may be stolen), so
-// repeated OTP failures lock the account until the password is reset.
-const MAX_OTP_FAILURES_24H = 10;
+// Wrong passwords are throttled with growing delays and wrong one-time codes eventually lock
+// the account (rules in utils/throttle.js and utils/otpLock.js, values in
+// config/securityLimits.js).
+const OTP_LIFETIME_MS = ACCOUNT_LIMITS.otp.codeLifetimeMs;
 const ACCOUNT_LOCKED = "Your account has been locked after repeated incorrect one-time codes. Please use 'Forgot password' to reset your password and unlock it.";
-const MAX_OTP_ATTEMPTS = 5;
-const MAX_OTP_RESENDS = 5;
-const OTP_RESEND_WINDOW_MS = 15 * 60 * 1000;
+const MAX_OTP_ATTEMPTS = ACCOUNT_LIMITS.otp.attemptsPerLogin;
 
 
 
@@ -74,7 +59,7 @@ if (encryptionKey.length !== 32) {
 // Render login page
 router.get("/login", (req, res) => {
     const timeout = req.query.timeout;
-    res.render("login.ejs", {error: null, timeout, integrity: req.query.integrity, registered: req.query.registered, step: "credentials", email: null});
+    res.render("login.ejs", {error: null, timeout, integrity: req.query.integrity, registered: req.query.registered, reset: req.query.reset, step: "credentials", email: null});
 });
   
 // Handle login submission
@@ -119,40 +104,31 @@ router.post("/login", loginLimiter, async (req, res) => {
       };
 
       if (resend === "true") {
-        const now = Date.now();
-        const windowStarted = req.session.otpResendWindowStarted || now;
-        if (now - windowStarted > OTP_RESEND_WINDOW_MS) {
-          req.session.otpResendWindowStarted = now;
-          req.session.otpResends = 0;
-        }
-
-        if ((req.session.otpResends || 0) >= MAX_OTP_RESENDS) {
-          return res.render("login.ejs", {
-            email,
-            step: "otp",
-            error: "Too many OTP requests. Please restart the login process later."
-          });
-        }
-
         const recentOtp = await db.query(
           "SELECT created_at FROM otps WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1",
           [user.user_id]
         );
+        const resendCheck = checkOtpResend({
+          windowStarted: req.session.otpResendWindowStarted,
+          resends: req.session.otpResends,
+          lastSentMs: recentOtp.rows[0] ? new Date(recentOtp.rows[0].created_at).getTime() : null,
+          nowMs: Date.now()
+        });
+        req.session.otpResendWindowStarted = resendCheck.windowStarted;
+        req.session.otpResends = resendCheck.resends;
 
-        if (recentOtp.rows.length > 0) {
-          const lastSent = new Date(recentOtp.rows[0].created_at);
-          const secondsSinceLast = (Date.now() - lastSent.getTime()) / 1000;
-          if (secondsSinceLast < 60) {
-            return res.render("login.ejs", {
-              email,
-              step: "otp",
-              error: `Please wait ${Math.ceil(60 - secondsSinceLast)} seconds before resending.`
-            });
-          }
+        if (!resendCheck.allowed) {
+          return res.render("login.ejs", {
+            email,
+            step: "otp",
+            error: resendCheck.reason === "cooldown"
+              ? `Please wait ${resendCheck.waitSeconds} seconds before resending.`
+              : "Too many OTP requests. Please restart the login process later."
+          });
         }
 
         const otpCode = crypto.randomInt(100000, 1000000).toString();
-        const expiry = new Date(Date.now() + 5 * 60 * 1000);
+        const expiry = new Date(Date.now() + OTP_LIFETIME_MS);
         const hashedOtp = await bcrypt.hash(otpCode, 10);
 
         await db.query("DELETE FROM otps WHERE user_id = $1", [user.user_id]);
@@ -189,11 +165,11 @@ router.post("/login", loginLimiter, async (req, res) => {
         });
       }
 
-      if (!/^\d{6}$/.test(String(otp || ""))) {
+      if (typeof otp !== "string" || !/^\d{6}$/.test(otp)) {
         req.session.otpAttempts = (req.session.otpAttempts || 0) + 1;
         await logOtpAction(db, user.user_id, "failed", req);
         await delay(500);
-        if (await lockOnRepeatedOtpFailures(user.user_id, req)) {
+        if (await lockOnRepeatedOtpFailures(db, user.user_id, req)) {
           await db.query("DELETE FROM otps WHERE user_id = $1", [user.user_id]);
           delete req.session.pendingUser;
           delete req.session.otpAttempts;
@@ -213,7 +189,7 @@ router.post("/login", loginLimiter, async (req, res) => {
         req.session.otpAttempts = (req.session.otpAttempts || 0) + 1;
         await logOtpAction(db, user.user_id, "failed", req);
         await delay(500);
-        if (await lockOnRepeatedOtpFailures(user.user_id, req)) {
+        if (await lockOnRepeatedOtpFailures(db, user.user_id, req)) {
           await db.query("DELETE FROM otps WHERE user_id = $1", [user.user_id]);
           delete req.session.pendingUser;
           delete req.session.otpAttempts;
@@ -296,14 +272,11 @@ router.post("/login", loginLimiter, async (req, res) => {
     // sped up. The reply is the same generic failure message as any other.
     const nowMs = Date.now();
     const lastFailedMs = user.last_failed ? new Date(user.last_failed).getTime() : 0;
-    const failedAttempts = nowMs - lastFailedMs > OBSERVATION_WINDOW_MS ? 0 : user.failed_attempts;
+    const failedAttempts = recentPasswordFailures(user.failed_attempts, lastFailedMs, nowMs);
 
-    if (failedAttempts >= LOCKOUT_THRESHOLD) {
-      const delayMs = Math.min(2000 * 2 ** (failedAttempts - LOCKOUT_THRESHOLD), MAX_DELAY_MS);
-      if (nowMs - lastFailedMs < delayMs) {
-        await logSecurityEvent(db, "login_throttled", req, user.user_id);
-        throw new LoginError(LOGIN_FAILED);
-      }
+    if (isPasswordThrottled(failedAttempts, lastFailedMs, nowMs)) {
+      await logSecurityEvent(db, "login_throttled", req, user.user_id);
+      throw new LoginError(LOGIN_FAILED);
     }
 
     const validPassword = await verifyPassword(password, user.password);
@@ -342,7 +315,7 @@ router.post("/login", loginLimiter, async (req, res) => {
 
     // Generate and Send OTP
     const otpCode = crypto.randomInt(100000, 1000000).toString();
-    const expiry = new Date(Date.now() + 5 * 60 * 1000);  // 5 min Expiry
+    const expiry = new Date(Date.now() + OTP_LIFETIME_MS);
 
     const hashedOtp = await bcrypt.hash(otpCode, 10);
 
@@ -464,7 +437,7 @@ router.post("/logout", (req, res) => {
     req.session.destroy(err => {
         if (err) {
             console.error("Logout error: ", err);
-            return res.redirect("/profile");
+            return res.redirect("/");
         }
         res.clearCookie("foodblog.sid");
         res.redirect("/login");
@@ -480,7 +453,7 @@ router.post("/forgot-password", forgotLimiter, async (req, res) => {
     // Every request takes at least this long, whether or not the email is registered,
     // so response time cannot be used to find out which emails have accounts.
     const startedAt = Date.now();
-    const MIN_RESPONSE_MS = 800;
+    const MIN_FORGOT_MS = MIN_RESPONSE_MS.forgotPassword;
     try {
         const baseUrl = process.env.APP_BASE_URL;
         if (!baseUrl) throw new Error("APP_BASE_URL is not configured.");
@@ -507,13 +480,18 @@ router.post("/forgot-password", forgotLimiter, async (req, res) => {
           }
         }
 
-        if (matchedUser) {
+        // One reset email per account per cooldown, however many addresses ask, so
+        // nobody can flood a user's inbox. The response is the same either way.
+        const { linkLifetimeMs } = ACCOUNT_LIMITS.passwordReset;
+        const recentlySent = resetEmailRecentlySent(matchedUser?.reset_token_expiry, Date.now());
+
+        if (matchedUser && !recentlySent) {
           const user = matchedUser;
 
           // Create token for reset link and Time window
           const token = crypto.randomBytes(32).toString("hex");
           const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
-          const expiry = new Date(Date.now() + (1000 * 60 * 60));
+          const expiry = new Date(Date.now() + linkLifetimeMs);
 
           await db.query(
               "UPDATE users SET reset_token = $1, reset_token_expiry = $2 WHERE user_id = $3",
@@ -527,7 +505,7 @@ router.post("/forgot-password", forgotLimiter, async (req, res) => {
             .catch(err => console.error("Password reset email failed:", err.message));
         }
 
-        await delay(Math.max(0, MIN_RESPONSE_MS - (Date.now() - startedAt)));
+        await delay(Math.max(0, MIN_FORGOT_MS - (Date.now() - startedAt)));
         res.render("forgot-password.ejs", { 
           error: null,
           message: "If that email address is in our database, we will send you an email to reset your password."
@@ -535,7 +513,7 @@ router.post("/forgot-password", forgotLimiter, async (req, res) => {
 
     } catch (err) {
         console.error("Forgot password error: ", err);
-        await delay(Math.max(0, MIN_RESPONSE_MS - (Date.now() - startedAt)));
+        await delay(Math.max(0, MIN_FORGOT_MS - (Date.now() - startedAt)));
         res.render("forgot-password.ejs", {
           error: "Something went wrong",
           message: null
@@ -544,7 +522,7 @@ router.post("/forgot-password", forgotLimiter, async (req, res) => {
 });
 
 
-router.get("/reset-password/:token", async (req, res) => {
+router.get("/reset-password/:token", resetLimiter, async (req, res) => {
     const { token } = req.params;
     const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
 
@@ -576,7 +554,7 @@ router.get("/reset-password/:token", async (req, res) => {
 });
 
 
-router.post("/reset-password/:token", async (req, res) => {
+router.post("/reset-password/:token", resetLimiter, async (req, res) => {
     const { token } = req.params;
     const { password, confirmPassword } = req.body;
     const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
@@ -630,6 +608,8 @@ router.post("/reset-password/:token", async (req, res) => {
       );
       await client.query("COMMIT");
       await logSecurityEvent(db, "password_reset_completed", req, updateResult.rows[0].user_id);
+      // Restarts the count of failed one-time codes (see utils/otpLock.js).
+      await logOtpAction(db, updateResult.rows[0].user_id, "password_reset", req);
     } catch (err) {
       await client.query("ROLLBACK");
       throw err;

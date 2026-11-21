@@ -15,6 +15,10 @@
            <p class="msg success">Registration received. If the details were accepted you can now log in.</p>
         <% } %>
 
+        <% if (typeof reset !== "undefined") { %>
+           <p class="msg success">Your password has been changed. Please log in.</p>
+        <% } %>
+
         <% if (typeof integrity !== "undefined") { %>
            <p class="msg error">You were signed out because your connection details changed. Please log in again.</p>
         <% } %>
@@ -71,7 +75,7 @@
             <button type="submit" name="register-btn" class="btn btn-big">Log In</button>
         </div>
 
-        <p><a class="register" href="/signup">Don't Have an account? Login</a></p>
+        <p><a class="register" href="/signup">Don't have an account? Sign up</a></p>
     </form>
 </div>
 <div class="right"></div>

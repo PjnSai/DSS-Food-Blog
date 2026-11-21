@@ -1,6 +1,9 @@
 <%- include("partials/header.ejs") %>
 <main class="container">
 <h1><%= editing ? "Edit Recipe" : "Submit a New Recipe" %></h1>
+<% if (locals.error) { %>
+  <p class="msg error"><%= error %></p>
+<% } %>
 
 <form id="recipeForm"
   action="<%= editing ? '/recipe/' + recipe.recipe_id + '/edit' : '/submit-recipe' %>"

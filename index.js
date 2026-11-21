@@ -13,7 +13,9 @@ import { validateSession } from "./middleware/sessionIntegrity.js";
 import { csrfProtection } from "./middleware/csrf.js";
 import { openDisplayName } from "./utils/crypto.js";
 import { createRateLimiter } from "./middleware/rateLimit.js";
+import { RATE_LIMITS, SIZE_LIMITS } from "./config/securityLimits.js";
 import { logSecurityEvent } from "./utils/securityLog.js";
+import { helmetOptions, sessionCookie } from "./config/securityHeaders.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -48,32 +50,11 @@ function requireEnvironment() {
 requireEnvironment();
 
 app.set("view engine", "ejs");
-app.use(express.urlencoded({ extended: true, limit: "100kb" }));
-// Content-Security-Policy: second line of defence against XSS. Only this site and the
-// two CDNs the pages already use may supply scripts and styles; inline scripts and
-// inline event handlers are not allowed (page scripts live in /public/js).
-const isProduction = process.env.NODE_ENV === "production";
-app.use(helmet({
-  contentSecurityPolicy: {
-    useDefaults: false,
-    directives: {
-      defaultSrc: ["'self'"],
-      scriptSrc: ["'self'", "https://cdn.jsdelivr.net"],
-      styleSrc: ["'self'", "https://cdn.jsdelivr.net", "https://fonts.googleapis.com"],
-      fontSrc: ["'self'", "https://fonts.gstatic.com"],
-      imgSrc: ["'self'", "data:"],
-      connectSrc: ["'self'", "https://cdn.jsdelivr.net"],
-      frameSrc: ["https://www.youtube.com", "https://youtube.com"],
-      objectSrc: ["'none'"],
-      baseUri: ["'self'"],
-      formAction: ["'self'"],
-      frameAncestors: ["'none'"],
-      ...(isProduction ? { upgradeInsecureRequests: [] } : {})
-    }
-  },
-  frameguard: { action: "deny" },
-  referrerPolicy: { policy: "strict-origin-when-cross-origin" }
-}));
+app.use(express.urlencoded({ extended: true, limit: SIZE_LIMITS.formBody }));
+app.use(helmet(helmetOptions()));
+
+// Denial of service: a per-IP limit on every request, including static files and uploads.
+app.use(createRateLimiter(RATE_LIMITS.allRequests));
 
 // Static files come after Helmet so images and scripts also get the security headers
 // (nosniff stops an uploaded file being treated as a script or page).
@@ -85,7 +66,7 @@ app.use(express.static("public", {
 // Denial of service: a general per-IP limit on every page request. It sits after the
 // static files so loading a page's CSS and images does not use it up. Login, signup,
 // search and recipe writes also have tighter limits of their own.
-app.use(createRateLimiter({ windowMs: 60 * 1000, max: 300 }));
+app.use(createRateLimiter(RATE_LIMITS.global));
 
 // Pages are generated per user, so browsers and proxies must not keep copies. Without
 // this, the Back button after logging out can show a logged-in page from the cache.
@@ -125,12 +106,7 @@ app.use(session({
   name: "foodblog.sid",
   saveUninitialized: false,
   resave: false,
-  cookie: {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
-    sameSite: "strict",
-    maxAge: 1000 * 60 * 60
-  }
+  cookie: sessionCookie()
 }));
 
 app.use(validateSession);
@@ -149,9 +125,10 @@ app.use((req, res, next) => {
 app.use((req, res, next) => {
   res.locals.session = req.session;
   // Decrypted only for this response; the session store only holds the encrypted name.
+  // Sessions made before the name was encrypted have no name; show none rather than fail.
   res.locals.displayName = req.session.user?.name
     ? openDisplayName(req.session.user.name, Buffer.from(process.env.ENCRYPTION_KEY, "hex"))
-    : null;
+    : { firstname: "", lastname: "" };
   try {
     res.locals.csrfToken = req.csrfToken();
   } catch {

@@ -10,6 +10,8 @@
                         if (/[A-Z]/.test(val)) strength++;
                         if (/\d/.test(val)) strength++;
                         if (/[\W_]/.test(val)) strength++;
+                        message.classList.remove("error", "warning", "success");
+                        message.classList.add("msg");
 
                         switch (strength) {
                             case 0:

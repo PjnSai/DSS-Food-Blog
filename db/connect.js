@@ -19,11 +19,12 @@ export const db = new Pool({
 })
 
 export const connectDB = () => {
-    db.connect((err, res) => {
+    db.connect((err, client, release) => {
         if (err) {
             console.log("Error connecting to the database", err)
         } else {
             console.log("Database connection is successful")
+            release(); // return the test connection to the pool
         }
     });
 };

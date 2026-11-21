@@ -33,8 +33,10 @@ function rejection(message) {
 }
 
 export function csrfProtection(req, res, next) {
-  // Views call req.csrfToken() to put the token in their forms.
+  // Views call req.csrfToken() to put the token in their forms. It is also put straight
+  // into the view data, so a form re-shown after an upload route still carries it.
   req.csrfToken = () => tokenFor(req);
+  if (res && res.locals) res.locals.csrfToken = tokenFor(req);
 
   if (SAFE_METHODS.has(req.method)) return next();
 

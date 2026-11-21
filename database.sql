@@ -52,7 +52,7 @@ CREATE TABLE otps (
 CREATE TABLE otp_logs (
   log_id SERIAL PRIMARY KEY,
   user_id INTEGER REFERENCES users(user_id) ON DELETE CASCADE,
-  action VARCHAR(20) NOT NULL, -- 'generated', 'resend', 'failed', 'success'
+  action VARCHAR(20) NOT NULL, -- 'generated', 'resend', 'failed', 'success', 'password_reset'
   ip_address VARCHAR(45),
   user_agent TEXT,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP

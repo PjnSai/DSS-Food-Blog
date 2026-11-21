@@ -7,9 +7,10 @@ import path from "path";
 import fs from "fs";
 import crypto from "node:crypto";
 import { decryptInfo, decrypt } from "../utils/crypto.js";
-import { validateRecipeInput, validateVideoUrl, validateComment } from "../utils/validation.js";
+import { validateRecipeInput, validateVideoUrl, validateComment, cleanRecipeLists, toTextList } from "../utils/validation.js";
 import { csrfProtection } from "../middleware/csrf.js";
 import { createRateLimiter } from "../middleware/rateLimit.js";
+import { RATE_LIMITS, SIZE_LIMITS, PAGE_SIZES } from "../config/securityLimits.js";
 import { readPage, pageWindow, buildPagination } from "../utils/pagination.js";
 
 // Checks if encryption key exists
@@ -49,10 +50,10 @@ const upload = multer({
   storage,
   fileFilter,
   limits: {
-    fileSize: 5 * 1024 * 1024,
-    files: 11,
-    fields: 100,
-    parts: 120,
+    fileSize: SIZE_LIMITS.imageBytes,
+    files: SIZE_LIMITS.extraImages + 1,
+    fields: SIZE_LIMITS.formFields,
+    parts: SIZE_LIMITS.formFields + SIZE_LIMITS.extraImages + 1,
   },
 });
 
@@ -81,6 +82,19 @@ function detectImageType(buffer) {
   )
     return "image/webp";
   return null;
+}
+
+// Removes stored images by name (used when a recipe or one of its images is removed).
+// Only the base name is used, so a stored value can never point outside the uploads folder.
+function removeImageFiles(names = []) {
+  for (const name of names) {
+    if (!name) continue;
+    try {
+      fs.unlinkSync(path.join("public", "uploads", path.basename(name)));
+    } catch {
+      /* already gone */
+    }
+  }
 }
 
 function cleanupUploadedFiles(files = {}) {
@@ -118,7 +132,7 @@ function validateAndNormaliseUploadedFiles(files = {}) {
 
 const uploadFields = upload.fields([
   { name: "main_image", maxCount: 1 },
-  { name: "extra_images", maxCount: 10 },
+  { name: "extra_images", maxCount: SIZE_LIMITS.extraImages },
 ]);
 
 const uploadAndValidateCsrf = (req, res, next) => {
@@ -126,7 +140,7 @@ const uploadAndValidateCsrf = (req, res, next) => {
     if (err) {
       cleanupUploadedFiles(req.files);
       if (err instanceof multer.MulterError && err.code === "LIMIT_FILE_SIZE") {
-        return res.status(413).send("Image files must be 5 MB or smaller.");
+        return res.status(413).send(`Image files must be ${SIZE_LIMITS.imageBytes / 1024 / 1024} MB or smaller.`);
       }
       return res.status(400).send(err.message || "Invalid upload.");
     }
@@ -138,7 +152,11 @@ const uploadAndValidateCsrf = (req, res, next) => {
       return res.status(400).send(error.message);
     }
 
-    return csrfProtection(req, res, next);
+    // If the CSRF check fails, delete the files this request uploaded before refusing it.
+    return csrfProtection(req, res, (csrfError) => {
+      if (csrfError) cleanupUploadedFiles(req.files);
+      next(csrfError);
+    });
   });
 };
 
@@ -147,10 +165,10 @@ const router = express.Router();
 // Per-IP limits (denial of service). Search runs a database query for each request, and
 // recipe writes can carry up to ~55 MB of images, so both are limited more tightly than
 // the general limit in index.js.
-const searchLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 60 });
-const writeLimiter = createRateLimiter({ windowMs: 60 * 60 * 1000, max: 30 });
+const searchLimiter = createRateLimiter(RATE_LIMITS.search);
+const writeLimiter = createRateLimiter(RATE_LIMITS.recipeWrite);
 // Comments: stops one client flooding a recipe with comments.
-const commentLimiter = createRateLimiter({ windowMs: 10 * 60 * 1000, max: 10 });
+const commentLimiter = createRateLimiter(RATE_LIMITS.comment);
 
 // Route ids must be plain positive whole numbers. Anything else is "not found" before it
 // reaches the database (instead of a database type error and a 500 page).
@@ -216,14 +234,11 @@ router.post(
         ingredients,
         steps,
       });
-      const ingredientsArray = (
-        Array.isArray(ingredients) ? ingredients : [ingredients]
-      );
-      const stepsArray = (Array.isArray(steps) ? steps : [steps]);
-      let tagArray = [];
-      if (tags) {
-        tagArray = (Array.isArray(tags) ? tags : [tags]);
-      }
+      // Save exactly the validated lists: no blank or non-text entries, only known tags.
+      const lists = cleanRecipeLists({ ingredients, steps, tags });
+      const ingredientsArray = lists.ingredients;
+      const stepsArray = lists.steps;
+      const tagArray = lists.tags;
       const cleanTitle = title;
       const cleanDescription = description;
       const cleanVideo = validateVideoUrl(video);
@@ -262,7 +277,7 @@ router.post(
       console.error("Recipe submission failed:", err.message);
       cleanupUploadedFiles(req.files);
       res.status(400).render("submit.ejs", {
-        recipe: req.body,
+        recipe: { ...req.body, ...cleanRecipeLists(req.body) },
         editing: false,
         error: err.message || "Failed to submit recipe.",
       });
@@ -285,10 +300,10 @@ function commentAuthorName(row) {
 
 // Fixed messages chosen by a code in the URL, so no user input is reflected into the page.
 const COMMENT_MESSAGES = {
-  invalid: "Comments must be between 1 and 1000 characters.",
+  invalid: `Comments must be between 1 and ${SIZE_LIMITS.commentLength} characters.`,
   closed: "Comments are turned off for this recipe.",
 };
-const COMMENTS_PER_PAGE = 10;
+const COMMENTS_PER_PAGE = PAGE_SIZES.comments;
 
 // The video link is checked again when the page is shown, so only a canonical YouTube
 // embed address can ever reach the iframe. Links saved by the older code (which were
@@ -455,8 +470,10 @@ router.post(
         [req.params.id],
       );
       const recipe = result.rows[0];
-      if (!recipe || recipe.user_id !== req.session.user.id)
+      if (!recipe || recipe.user_id !== req.session.user.id) {
+        cleanupUploadedFiles(req.files);
         return res.status(403).send("Not authorized");
+      }
 
       // Input Validation
       const {
@@ -482,14 +499,11 @@ router.post(
         steps,
       });
 
-      const ingredientsArray = (
-        Array.isArray(ingredients) ? ingredients : [ingredients]
-      );
-      const stepsArray = (Array.isArray(steps) ? steps : [steps]);
-      let tagArray = [];
-      if (tags) {
-        tagArray = (Array.isArray(tags) ? tags : [tags]);
-      }
+      // Save exactly the validated lists: no blank or non-text entries, only known tags.
+      const lists = cleanRecipeLists({ ingredients, steps, tags });
+      const ingredientsArray = lists.ingredients;
+      const stepsArray = lists.steps;
+      const tagArray = lists.tags;
       const cleanTitle = title;
       const cleanDescription = description;
       const cleanVideo = validateVideoUrl(video);
@@ -530,6 +544,10 @@ router.post(
         filteredImages.push(...newImages);
       }
 
+      if (filteredImages.length > SIZE_LIMITS.extraImages) {
+        throw new Error(`A recipe can have at most ${SIZE_LIMITS.extraImages} extra images. Delete some first.`);
+      }
+
       updateQuery += `, extra_images = $${values.length + 1}`;
       values.push(filteredImages);
       updateQuery += ` WHERE recipe_id = $${values.length + 1}`;
@@ -537,23 +555,24 @@ router.post(
 
       await db.query(updateQuery, values);
 
+      // The database update is done; now remove image files that are no longer used.
       const removedImages = currentImages.filter((img) =>
         deleteImagesArray.includes(img),
       );
-      for (const image of removedImages) {
-        const imagePath = path.join("public", "uploads", path.basename(image));
-        try {
-          fs.unlinkSync(imagePath);
-        } catch {
-          /* database update is already complete */
-        }
-      }
+      if (req.files.main_image?.length > 0) removedImages.push(recipe.main_image);
+      removeImageFiles(removedImages);
       res.redirect(`/recipe/${req.params.id}`);
     } catch (err) {
       console.error("Error updating recipe:", err.message);
       cleanupUploadedFiles(req.files);
       return res.status(400).render("submit.ejs", {
-        recipe: req.body,
+        recipe: {
+          ...req.body,
+          recipe_id: req.params.id,
+          ingredients: toTextList(req.body.ingredients),
+          steps: toTextList(req.body.steps),
+          tags: toTextList(req.body.tags),
+        },
         editing: true,
         error: err.message || "Error updating recipe",
       });
@@ -577,6 +596,7 @@ router.post("/recipe/:id/delete", ensureAuthenticated, writeLimiter, async (req,
       "DELETE FROM recipes WHERE recipe_id = $1 AND user_id = $2",
       [req.params.id, req.session.user.id],
     );
+    removeImageFiles([recipe.main_image, ...(recipe.extra_images || [])]);
     res.redirect("/browse");
   } catch (err) {
     console.error(err);
@@ -585,13 +605,13 @@ router.post("/recipe/:id/delete", ensureAuthenticated, writeLimiter, async (req,
 });
 
 // Display recipes and allow search of recipes, one page at a time
-const RECIPES_PER_PAGE = 12;
+const RECIPES_PER_PAGE = PAGE_SIZES.recipes;
 router.get("/browse", searchLimiter, async (req, res) => {
   // Only a plain string is accepted, trimmed and capped. LIKE wildcards typed by the
   // user are escaped so they match literally. The value is still passed as a bound
   // parameter, never concatenated into the SQL.
   const searchTerm =
-    typeof req.query.q === "string" ? req.query.q.trim().slice(0, 100) : "";
+    typeof req.query.q === "string" ? req.query.q.trim().slice(0, SIZE_LIMITS.searchTermLength) : "";
   const page = readPage(req.query.page);
   const { limit, offset } = pageWindow(page, RECIPES_PER_PAGE);
   try {

@@ -1,3 +1,5 @@
+import { SIZE_LIMITS } from "../config/securityLimits.js";
+
 export const cleanup = (data = "") => {
     return data.charAt(0).toUpperCase() + data.slice(1).trim();
 };
@@ -97,8 +99,24 @@ export const validateVideoUrl = (value) => {
     return `https://www.youtube.com/embed/${id}`;
 };
 
+// The only tags the recipe form offers; anything else sent in a request is dropped.
+export const ALLOWED_TAGS = ["vegan", "vegetarian", "gluten-free", "dessert", "breakfast"];
+
+// Turns a form value (one value or a list) into a list of non-empty text values.
+export const toTextList = (value) =>
+    (Array.isArray(value) ? value : [value])
+        .filter((v) => typeof v === "string" && v.trim() !== "")
+        .map((v) => v.trim());
+
+// The ingredient, step and tag lists exactly as they will be saved.
+export const cleanRecipeLists = ({ ingredients, steps, tags }) => ({
+    ingredients: toTextList(ingredients),
+    steps: toTextList(steps),
+    tags: [...new Set(toTextList(tags).filter((t) => ALLOWED_TAGS.includes(t)))],
+});
+
 // Comments: plain text only (it is escaped when shown), 1 to 1000 characters.
-export const COMMENT_MAX_LENGTH = 1000;
+export const COMMENT_MAX_LENGTH = SIZE_LIMITS.commentLength;
 export const validateComment = (value) => {
     if (typeof value !== "string") throw new Error("Invalid comment.");
     const text = value.replace(/\r\n/g, "\n").trim();
