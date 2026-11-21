@@ -27,7 +27,7 @@
           <div class="ingredient-item">
             <input type="text" name="ingredients[]" value="<%= i %>" required>
             <% if (index > 0) { %>
-              <button type="button" onclick="removeItem(this)">Remove</button>
+              <button type="button" data-action="remove-item">Remove</button>
             <% } %>
           </div>
         <% }) %>                      
@@ -37,7 +37,7 @@
         </div>
       <% } %>
     </div>
-    <button type="button" class="small-btn" onclick="addIngredient()">+ Add Ingredient</button>
+    <button type="button" class="small-btn" data-action="add-ingredient">+ Add Ingredient</button>
   </div>
 
   <!-- STEPS -->
@@ -49,7 +49,7 @@
           <div class="step-item">
             <input type="text" name="steps[]" value="<%= s %>" required>
             <% if (index > 0) { %>
-              <button type="button" onclick="removeItem(this)">Remove</button>
+              <button type="button" data-action="remove-item">Remove</button>
             <% } %>
           </div>
         <% }) %>
@@ -59,7 +59,7 @@
         </div>
       <% } %>
     </div>
-    <button type="button" class="small-btn" onclick="addStep()">+ Add Step</button>
+    <button type="button" class="small-btn" data-action="add-step">+ Add Step</button>
   </div>
 
   <div class="form-section">
@@ -86,19 +86,19 @@
       <option value="dessert" <%= recipe?.tags?.includes('dessert') ? 'selected' : '' %>>Dessert</option>
       <option value="breakfast" <%= recipe?.tags?.includes('breakfast') ? 'selected' : '' %>>Breakfast</option>
     </select>
-    <button type="button" onclick="clearTags()">Clear Tags</button>
+    <button type="button" data-action="clear-tags">Clear Tags</button>
   </div>
 
   <div class="form-section">
     <label for="main_image">Main Image*</label>
     <input type="file" id="main_image" name="main_image" accept="image/*" <%= editing ? '' : 'required' %>>
-    <button type="button" onclick="document.getElementById('main_image').value = ''">Clear</button>
+    <button type="button" data-clear="main_image">Clear</button>
   </div>
 
   <div class="form-section">
     <label for="extra_images">Additional Images</label>
     <input type="file" id="extra_images" name="extra_images" accept="image/*" multiple>
-    <button type="button" onclick="document.getElementById('extra_images').value = ''">Clear</button>
+    <button type="button" data-clear="extra_images">Clear</button>
   </div>
 
   <% if (editing && recipe.extra_images?.length) { %>
@@ -106,7 +106,7 @@
       <label>Existing Images</label>
       <% recipe.extra_images.forEach(img => { %>
         <div class="existing-image">
-          <img src="/uploads/<%= img %>" alt="Extra image" style="max-height: 100px; max-width: 100px;">
+          <img src="/uploads/<%= img %>" alt="Extra image" class="extra-thumb">
           <label><input type="checkbox" name="delete_images[]" value="<%= img %>"> Delete this image</label>
         </div>
       <% }) %>
@@ -131,124 +131,6 @@
 
 </form>
 
-<script>
-  function addIngredient() {
-    const div = document.getElementById("ingredientsList");
-    const container = document.createElement("div");
-    container.className = "ingredient-item";
-    const input = document.createElement("input");
-    input.type = "text";
-    input.name = "ingredients[]";
-    input.placeholder = "e.g., 1 cup flour";
-    input.required = true;
-    const remove = document.createElement("button");
-    remove.type = "button";
-    remove.innerText = "Remove";
-    remove.onclick = function () { removeItem(remove); };
-    container.appendChild(input);
-    container.appendChild(remove);
-    div.appendChild(container);
-  }
-
-  function addStep() {
-    const div = document.getElementById("stepsList");
-    const container = document.createElement("div");
-    container.className = "step-item";
-    const input = document.createElement("input");
-    input.type = "text";
-    input.name = "steps[]";
-    input.placeholder = "e.g., Mix flour and sugar";
-    input.required = true;
-    const remove = document.createElement("button");
-    remove.type = "button";
-    remove.innerText = "Remove";
-    remove.onclick = function () { removeItem(remove); };
-    container.appendChild(input);
-    container.appendChild(remove);
-    div.appendChild(container);
-  }
-
-  function removeItem(button) {
-  const list = button.closest(".dynamic-list");
-  const items = list.querySelectorAll("input[name$='[]']");
-  
-  if (items.length <= 1) {
-    alert("You must have at least one item.");
-    return;
-  }
-
-  const container = button.parentElement;
-  container.remove();
-}
-function clearTags() {
-  const tagSelect = document.getElementById("tags");
-  for (let option of tagSelect.options) {
-    option.selected = false;
-  }
-}
-</script>
-<script>
-document.getElementById("recipeForm").addEventListener("submit", function (e) {
-  const mainImage = document.getElementById("main_image").files[0];
-  const extraImages = document.getElementById("extra_images").files;
-
-  const isValidFile = (file) => {
-    return file && ['image/jpeg', 'image/png', 'image/gif', 'image/webp'].includes(file.type);
-  };
-
-  if (mainImage && !isValidFile(mainImage)) {
-    alert("Main image must be a JPG, PNG, GIF, or WebP.");
-    e.preventDefault();
-    return;
-  }
-
-  for (let file of extraImages) {
-    if (!isValidFile(file)) {
-      alert("Extra images must be JPG, PNG, GIF, or WebP only.");
-      e.preventDefault();
-      return;
-    }
-  }
-});
-</script>
-<script>
-function setupDropZone(inputElement) {
-  const form = document.getElementById("recipeForm");
-
-  form.addEventListener("dragover", (e) => {
-    e.preventDefault();
-  });
-
-  form.addEventListener("drop", (e) => {
-    e.preventDefault();
-    const files = [...e.dataTransfer.files];
-
-    const isValidImage = (file) =>
-      ['image/jpeg', 'image/png', 'image/gif', 'image/webp'].includes(file.type);
-
-    if (files.some(file => !isValidImage(file))) {
-      alert("Only image files (JPG, PNG, GIF, WebP) can be uploaded.");
-      return;
-    }
-
-    const dt = new DataTransfer();
-    files.forEach(file => {
-      if (isValidImage(file)) dt.items.add(file);
-    });
-
-    // Assign files to the right input
-    if (inputElement.multiple) {
-      inputElement.files = dt.files;
-    } else {
-      const dtSingle = new DataTransfer();
-      if (dt.files[0]) dtSingle.items.add(dt.files[0]);
-      inputElement.files = dtSingle.files;
-    }
-  });
-}
-
-setupDropZone(document.getElementById("main_image"));
-setupDropZone(document.getElementById("extra_images"));
-</script>
+<script src="/js/submit-recipe.js"></script>
 </main>
 <%- include("partials/footer.ejs") %>

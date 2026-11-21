@@ -19,7 +19,8 @@ import {
 } from '../utils/crypto.js';
 import { isPwned } from '../utils/checkPwnedPassword.js';
 import { escapeHTML } from '../utils/sanitize.js';
-import { validateSignupInput, isValidPassword } from '../utils/validation.js';
+import { validateSignupInput, isValidPassword, validateVideoUrl } from '../utils/validation.js';
+import { csrfProtection } from '../middleware/csrf.js';
 
 describe('Security Features Tests', function() {
   /********************************************
@@ -87,6 +88,31 @@ describe('Security Features Tests', function() {
       });
     });
     
+    describe('Session IP binding setting', function() {
+      afterEach(function() {
+        delete process.env.SESSION_BIND_IP;
+      });
+
+      it('should allow an IP change when SESSION_BIND_IP is false', function() {
+        process.env.SESSION_BIND_IP = 'false';
+        req.session.user = { id: 1 };
+        req.session.ua = 'Mozilla/5.0';
+        req.session.ip = '192.168.1.1';
+        validateSession(req, res, next);
+        expect(next.calledOnce).to.be.true;
+      });
+
+      it('should still reject a User-Agent change when SESSION_BIND_IP is false', function() {
+        process.env.SESSION_BIND_IP = 'false';
+        req.session.user = { id: 1 };
+        req.session.ua = 'Different-UA';
+        req.session.ip = '127.0.0.1';
+        validateSession(req, res, next);
+        expect(next.called).to.be.false;
+        expect(res.redirect.calledWith('/login?integrity=1')).to.be.true;
+      });
+    });
+
     describe('Idle Timeout Middleware', function() {
       let clock;
       
@@ -385,6 +411,98 @@ describe('Security Features Tests', function() {
   /*****************************
    * CSRF PROTECTION TESTS
    *****************************/
+  describe('Video URL validation', function() {
+    const embed = 'https://www.youtube.com/embed/dQw4w9WgXcQ';
+
+    it('should turn watch, short and embed links into one canonical embed URL', function() {
+      expect(validateVideoUrl('https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=5s')).to.equal(embed);
+      expect(validateVideoUrl('https://youtu.be/dQw4w9WgXcQ?si=abc')).to.equal(embed);
+      expect(validateVideoUrl('https://www.youtube.com/embed/dQw4w9WgXcQ')).to.equal(embed);
+    });
+
+    it('should return an empty string when no video is given', function() {
+      expect(validateVideoUrl('')).to.equal('');
+    });
+
+    it('should reject other hosts, non-HTTPS links and script URLs', function() {
+      expect(() => validateVideoUrl('https://evil.example/watch?v=dQw4w9WgXcQ')).to.throw();
+      expect(() => validateVideoUrl('http://www.youtube.com/watch?v=dQw4w9WgXcQ')).to.throw();
+      expect(() => validateVideoUrl('javascript:alert(1)')).to.throw();
+    });
+
+    it('should reject YouTube pages that are not a video and malformed IDs', function() {
+      expect(() => validateVideoUrl('https://www.youtube.com/redirect?q=https://evil.example')).to.throw();
+      expect(() => validateVideoUrl('https://www.youtube.com/watch?v="><script>alert(1)</script>')).to.throw();
+    });
+  });
+
+  describe('CSRF token middleware', function() {
+    const makeReq = (method, { session = {}, body = {}, headers = { Host: 'localhost:3000' } } = {}) => ({
+      method, session, body,
+      get: (name) => headers[name]
+    });
+
+    it('should let safe requests through and provide a token for forms', function() {
+      const req = makeReq('GET');
+      const next = sinon.spy();
+      csrfProtection(req, {}, next);
+      expect(next.calledOnceWithExactly()).to.be.true;
+      expect(req.csrfToken()).to.be.a('string').with.length.above(30);
+    });
+
+    it('should give the same token for the whole session and a different one per session', function() {
+      const a = makeReq('GET');
+      csrfProtection(a, {}, () => {});
+      const first = a.csrfToken();
+      expect(a.csrfToken()).to.equal(first);
+      const b = makeReq('GET');
+      csrfProtection(b, {}, () => {});
+      expect(b.csrfToken()).to.not.equal(first);
+    });
+
+    it('should accept a POST that carries the session token', function() {
+      const session = { csrfToken: 'a'.repeat(43) };
+      const next = sinon.spy();
+      csrfProtection(makeReq('POST', { session, body: { _csrf: session.csrfToken } }), {}, next);
+      expect(next.calledOnceWithExactly()).to.be.true;
+    });
+
+    it('should reject a POST with no token, a wrong token, or no session token', function() {
+      const session = { csrfToken: 'a'.repeat(43) };
+      for (const req of [
+        makeReq('POST', { session }),
+        makeReq('POST', { session, body: { _csrf: 'b'.repeat(43) } }),
+        makeReq('POST', { session: {}, body: { _csrf: 'a'.repeat(43) } })
+      ]) {
+        const next = sinon.spy();
+        csrfProtection(req, {}, next);
+        expect(next.firstCall.args[0]).to.have.property('code', 'EBADCSRFTOKEN');
+      }
+    });
+
+    it('should reject a POST from another origin even with a valid token', function() {
+      const session = { csrfToken: 'a'.repeat(43) };
+      const next = sinon.spy();
+      csrfProtection(makeReq('POST', {
+        session,
+        body: { _csrf: session.csrfToken },
+        headers: { Host: 'localhost:3000', Origin: 'https://evil.example' }
+      }), {}, next);
+      expect(next.firstCall.args[0]).to.have.property('code', 'EBADCSRFTOKEN');
+    });
+
+    it('should accept a POST from the same origin', function() {
+      const session = { csrfToken: 'a'.repeat(43) };
+      const next = sinon.spy();
+      csrfProtection(makeReq('POST', {
+        session,
+        body: { _csrf: session.csrfToken },
+        headers: { Host: 'localhost:3000', Origin: 'http://localhost:3000' }
+      }), {}, next);
+      expect(next.calledOnceWithExactly()).to.be.true;
+    });
+  });
+
   describe('CSRF Protection', function() {
     it('should set sameSite cookie attribute to strict', function() {
       // Create a mock express app to test session cookie settings

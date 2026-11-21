@@ -11,6 +11,14 @@
            <p class="msg error">Session expired due to inactivity.</p>
         <% } %>
 
+        <% if (typeof registered !== "undefined") { %>
+           <p class="msg success">Registration received. If the details were accepted you can now log in.</p>
+        <% } %>
+
+        <% if (typeof integrity !== "undefined") { %>
+           <p class="msg error">You were signed out because your connection details changed. Please log in again.</p>
+        <% } %>
+
         <% if(locals.error) { %>
             <div class="msg error">
                  <li><%=error%> </li>

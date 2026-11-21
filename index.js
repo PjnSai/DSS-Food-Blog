@@ -11,6 +11,7 @@ import fs from "fs";
 import helmet from "helmet";
 import { validateSession } from "./middleware/sessionIntegrity.js";
 import { csrfProtection } from "./middleware/csrf.js";
+import { openDisplayName } from "./utils/crypto.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -46,14 +47,37 @@ requireEnvironment();
 
 app.set("view engine", "ejs");
 app.use(express.urlencoded({ extended: true, limit: "100kb" }));
+// Content-Security-Policy: second line of defence against XSS. Only this site and the
+// two CDNs the pages already use may supply scripts and styles; inline scripts and
+// inline event handlers are not allowed (page scripts live in /public/js).
+const isProduction = process.env.NODE_ENV === "production";
+app.use(helmet({
+  contentSecurityPolicy: {
+    useDefaults: false,
+    directives: {
+      defaultSrc: ["'self'"],
+      scriptSrc: ["'self'", "https://cdn.jsdelivr.net"],
+      styleSrc: ["'self'", "https://cdn.jsdelivr.net", "https://fonts.googleapis.com"],
+      fontSrc: ["'self'", "https://fonts.gstatic.com"],
+      imgSrc: ["'self'", "data:"],
+      connectSrc: ["'self'", "https://cdn.jsdelivr.net"],
+      frameSrc: ["https://www.youtube.com", "https://youtube.com"],
+      objectSrc: ["'none'"],
+      baseUri: ["'self'"],
+      formAction: ["'self'"],
+      frameAncestors: ["'none'"],
+      ...(isProduction ? { upgradeInsecureRequests: [] } : {})
+    }
+  },
+  frameguard: { action: "deny" },
+  referrerPolicy: { policy: "strict-origin-when-cross-origin" }
+}));
+
+// Static files come after Helmet so images and scripts also get the security headers
+// (nosniff stops an uploaded file being treated as a script or page).
 app.use(express.static("public", {
   dotfiles: "ignore",
   index: false
-}));
-app.use(helmet({
-  contentSecurityPolicy: false,
-  frameguard: { action: "deny" },
-  referrerPolicy: { policy: "strict-origin-when-cross-origin" }
 }));
 
 const uploadDir = path.join(__dirname, "public", "uploads");
@@ -62,6 +86,20 @@ if (!fs.existsSync(uploadDir)) {
 }
 
 connectDB();
+
+// Behind a hosting proxy (Render, Heroku, nginx...) the app only sees the proxy's address
+// and thinks the connection is plain HTTP, so Secure cookies and client IPs break. Set
+// TRUST_PROXY to the number of proxies in front of the app (usually 1). Leave it unset on
+// localhost. "true" is refused because it lets any client fake its IP address.
+if (process.env.TRUST_PROXY) {
+  const hops = Number(process.env.TRUST_PROXY);
+  if (!Number.isInteger(hops) || hops < 1) {
+    throw new Error("TRUST_PROXY must be a whole number of proxies, such as 1.");
+  }
+  app.set("trust proxy", hops);
+} else if (process.env.NODE_ENV === "production") {
+  console.warn("NODE_ENV=production without TRUST_PROXY: behind a TLS-terminating proxy, Secure session cookies will not be set.");
+}
 
 app.use(session({
   store: new PgSession({
@@ -96,6 +134,10 @@ app.use((req, res, next) => {
 
 app.use((req, res, next) => {
   res.locals.session = req.session;
+  // Decrypted only for this response; the session store only holds the encrypted name.
+  res.locals.displayName = req.session.user?.name
+    ? openDisplayName(req.session.user.name, Buffer.from(process.env.ENCRYPTION_KEY, "hex"))
+    : null;
   try {
     res.locals.csrfToken = req.csrfToken();
   } catch {

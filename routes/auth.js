@@ -6,17 +6,54 @@ import bcrypt from "bcrypt";
 import crypto from "node:crypto";
 import slugify from "slugify";
 import { isPwned } from "../utils/checkPwnedPassword.js";
-import { encryptInfo, encrypt, decryptInfo, hashPassword, verifyPassword } from "../utils/crypto.js";
+import { encryptInfo, encrypt, decryptInfo, hashPassword, verifyPassword, sealDisplayName } from "../utils/crypto.js";
 import { logOtpAction } from "../utils/logOtpAction.js";
 import { sendPasswordResetEmail, sendOtpEmail } from "../utils/mailerService.js";
+import { createRateLimiter } from "../middleware/rateLimit.js";
 
 
 const router = express.Router();
 
+// Per-IP limits slow password guessing, OTP guessing, bulk account probing and email abuse.
+const loginLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 20 });
+const signupLimiter = createRateLimiter({ windowMs: 60 * 60 * 1000, max: 10 });
+const forgotLimiter = createRateLimiter({ windowMs: 60 * 60 * 1000, max: 10 });
+
+// Every login failure shows this same text, so the response never reveals whether an
+// account exists, is locked, or is being throttled (account enumeration).
+const LOGIN_FAILED = "Login failed; invalid email or password. If you have forgotten your password, use 'Forgot password'.";
+class LoginError extends Error {}
+// Every failed login takes at least this long in total (unknown email, wrong password,
+// locked or throttled account), so response time reveals nothing about the account.
+const MIN_LOGIN_FAILURE_MS = 800;
+
+// Counts recent failed OTP attempts (from the audit table) and locks the account at the limit.
+async function lockOnRepeatedOtpFailures(userId) {
+  const result = await db.query(
+    "SELECT COUNT(*) AS failures FROM otp_logs WHERE user_id = $1 AND action = 'failed' AND created_at > NOW() - INTERVAL '24 hours'",
+    [userId]
+  );
+  if (Number(result.rows[0].failures) >= MAX_OTP_FAILURES_24H) {
+    await db.query("UPDATE users SET is_locked = true WHERE user_id = $1", [userId]);
+    return true;
+  }
+  return false;
+}
+// Used to spend the same bcrypt time when the email is unknown.
+let dummyHashPromise;
+const getDummyHash = () => (dummyHashPromise ||= hashPassword("not-a-real-password"));
+
 
 const OBSERVATION_WINDOW_MS = 120 * 60 * 1000;  // 120 minutes
+// Wrong passwords: after LOCKOUT_THRESHOLD failures each further attempt must wait
+// 2s, 4s, 8s... up to MAX_DELAY_MS. This slows guessing without letting a stranger
+// lock the real owner out for long.
 const LOCKOUT_THRESHOLD = 3;
-const MAX_ATTEMPTS = 6;  // Beyond this = permanent lock
+const MAX_DELAY_MS = 5 * 60 * 1000;
+// Wrong one-time codes mean the password was already correct (it may be stolen), so
+// repeated OTP failures lock the account until the password is reset.
+const MAX_OTP_FAILURES_24H = 10;
+const ACCOUNT_LOCKED = "Your account has been locked after repeated incorrect one-time codes. Please use 'Forgot password' to reset your password and unlock it.";
 const MAX_OTP_ATTEMPTS = 5;
 const MAX_OTP_RESENDS = 5;
 const OTP_RESEND_WINDOW_MS = 15 * 60 * 1000;
@@ -35,12 +72,13 @@ if (encryptionKey.length !== 32) {
 // Render login page
 router.get("/login", (req, res) => {
     const timeout = req.query.timeout;
-    res.render("login.ejs", {error: null, timeout, step: "credentials", email: null});
+    res.render("login.ejs", {error: null, timeout, integrity: req.query.integrity, registered: req.query.registered, step: "credentials", email: null});
 });
   
 // Handle login submission
-router.post("/login", async (req, res) => {
+router.post("/login", loginLimiter, async (req, res) => {
   let { email, password, otp, step, resend } = req.body;
+  const startedAt = Date.now();
 
   try {
     await db.query("DELETE FROM otps WHERE otp_expires < NOW()"); // Clean up expired OTPs
@@ -66,7 +104,17 @@ router.post("/login", async (req, res) => {
         });
       }
 
-      const user = {...result.rows[0], decrypted: pendingUser.decrypted};
+      // Personal data is never kept in the session; decrypt from the database row when needed.
+      const row = result.rows[0];
+      const user = {
+        ...row,
+        decrypted: decryptInfo({
+          firstname: row.first_name,
+          lastname: row.last_name,
+          email: row.email,
+          phone: row.phone
+        }, encryptionKey)
+      };
 
       if (resend === "true") {
         const now = Date.now();
@@ -143,6 +191,12 @@ router.post("/login", async (req, res) => {
         req.session.otpAttempts = (req.session.otpAttempts || 0) + 1;
         await logOtpAction(db, user.user_id, "failed", req);
         await delay(500);
+        if (await lockOnRepeatedOtpFailures(user.user_id)) {
+          await db.query("DELETE FROM otps WHERE user_id = $1", [user.user_id]);
+          delete req.session.pendingUser;
+          delete req.session.otpAttempts;
+          return res.render("login.ejs", { error: ACCOUNT_LOCKED, step: "credentials", email: null });
+        }
         if (req.session.otpAttempts >= MAX_OTP_ATTEMPTS) {
           await db.query("DELETE FROM otps WHERE user_id = $1", [user.user_id]);
           delete req.session.pendingUser;
@@ -157,6 +211,12 @@ router.post("/login", async (req, res) => {
         req.session.otpAttempts = (req.session.otpAttempts || 0) + 1;
         await logOtpAction(db, user.user_id, "failed", req);
         await delay(500);
+        if (await lockOnRepeatedOtpFailures(user.user_id)) {
+          await db.query("DELETE FROM otps WHERE user_id = $1", [user.user_id]);
+          delete req.session.pendingUser;
+          delete req.session.otpAttempts;
+          return res.render("login.ejs", { error: ACCOUNT_LOCKED, step: "credentials", email: null });
+        }
         if (req.session.otpAttempts >= MAX_OTP_ATTEMPTS) {
           await db.query("DELETE FROM otps WHERE user_id = $1", [user.user_id]);
           delete req.session.pendingUser;
@@ -180,10 +240,8 @@ router.post("/login", async (req, res) => {
         if (err) throw err;
         req.session.user = {
           id: user.user_id,
-          email: user.decrypted.email,
           slug: user.slug,
-          firstname: user.decrypted.firstname,
-          lastname: user.decrypted.lastname
+          name: sealDisplayName(user.decrypted.firstname, user.decrypted.lastname, encryptionKey)
         };
         req.session.ua = req.get("User-Agent");
         req.session.ip = req.ip; 
@@ -197,9 +255,8 @@ router.post("/login", async (req, res) => {
 
 
     // Step 1: Check email and password
-    if (!email || !password) {
-      await delay(500);
-      throw new Error("Email and password are required.");
+    if (typeof email !== "string" || typeof password !== "string" || !email || !password) {
+      throw new LoginError("Email and password are required.");
     }
 
     const allUsers = await db.query("SELECT * FROM users"); // Decrypt each record to match email
@@ -214,7 +271,7 @@ router.post("/login", async (req, res) => {
                 phone: row.phone
             }, encryptionKey);
 
-            if (decrypted.email == email.trim()) {
+            if (decrypted.email.trim().toLowerCase() === email.trim().toLowerCase()) {
                 matchedUser = { ...row, decrypted };
   
                 break;
@@ -225,60 +282,50 @@ router.post("/login", async (req, res) => {
     }
 
     if (!matchedUser) {
-        await delay(500);
-        throw new Error("Login failed; Invalid email or password.");
+        await verifyPassword(password, await getDummyHash());
+        throw new LoginError(LOGIN_FAILED);
     }
 
     const user = matchedUser;
 
-    // Account lockout checks
-    if (user.is_locked) {
-      const now = new Date();
-      const lastFailed = new Date(user.last_failed || 0);
-      const elapsed = now - lastFailed;
+    // Progressive delay after repeated wrong passwords. While a delay is running the
+    // attempt is refused without even checking the password, so guessing cannot be
+    // sped up. The reply is the same generic failure message as any other.
+    const nowMs = Date.now();
+    const lastFailedMs = user.last_failed ? new Date(user.last_failed).getTime() : 0;
+    const failedAttempts = nowMs - lastFailedMs > OBSERVATION_WINDOW_MS ? 0 : user.failed_attempts;
 
-      if (user.failed_attempts >= MAX_ATTEMPTS) {
-        throw new Error("Login attempt has been permanently locked. Please reset your password.");
-      }
-
-      if (elapsed <= OBSERVATION_WINDOW_MS && user.failed_attempts >= LOCKOUT_THRESHOLD) {
-        const delayTime = Math.pow(2, user.failed_attempts - LOCKOUT_THRESHOLD) * 1000;
-        if (elapsed < delayTime) {
-          const remaining = Math.ceil((delayTime - elapsed) / 1000);
-          throw new Error(`Too many attempts. Try again in ${remaining} seconds.`);
-        }
-      } else {
-        await db.query("UPDATE users SET failed_attempts = 0 WHERE user_id = $1", [user.user_id]);
+    if (failedAttempts >= LOCKOUT_THRESHOLD) {
+      const delayMs = Math.min(2000 * 2 ** (failedAttempts - LOCKOUT_THRESHOLD), MAX_DELAY_MS);
+      if (nowMs - lastFailedMs < delayMs) {
+        throw new LoginError(LOGIN_FAILED);
       }
     }
 
     const validPassword = await verifyPassword(password, user.password);
     if (!validPassword) {
-      const updatedAttempts = user.failed_attempts + 1;
-      const shouldLock = updatedAttempts >= MAX_ATTEMPTS;
-
       await db.query(
-        "UPDATE users SET failed_attempts = $1, is_locked = $2, last_failed = NOW() WHERE user_id = $3",
-        [updatedAttempts, shouldLock, user.user_id]
+        "UPDATE users SET failed_attempts = $1, last_failed = NOW() WHERE user_id = $2",
+        [failedAttempts + 1, user.user_id]
       );
+      throw new LoginError(LOGIN_FAILED);
+    }
 
-      throw new Error(
-        shouldLock
-          ? "Account permanently locked. Please user 'Forgot Password' to reset access." 
-          : "Login failed; Invalid email or password."
-      );
+    // Only someone who knows the correct password gets to see that the account is
+    // locked, so this message cannot be used to find out which emails have accounts.
+    if (user.is_locked) {
+      throw new LoginError(ACCOUNT_LOCKED);
     }
 
     await db.query(
-      "UPDATE users SET failed_attempts = 0, is_locked = false, last_failed = NULL WHERE user_id = $1",
+      "UPDATE users SET failed_attempts = 0, last_failed = NULL WHERE user_id = $1",
       [user.user_id]
     );
 
     // Store pending user info for OTP step
     req.session.pendingUser = {
       id: user.user_id,
-      slug: user.slug,
-      decrypted: user.decrypted
+      slug: user.slug
     }
 
     // Replace any previous OTP and reset OTP attempt counters.
@@ -309,8 +356,11 @@ router.post("/login", async (req, res) => {
     });
   } catch (error) {
     console.error("Login error: ", error);
+    if (error instanceof LoginError) {
+      await delay(Math.max(0, MIN_LOGIN_FAILURE_MS - (Date.now() - startedAt)));
+    }
     res.render("login.ejs", {
-      error: error.message,
+      error: error instanceof LoginError ? error.message : "Something went wrong. Please try again.",
       step: step === "otp" ? "otp" : "credentials",
       email
     });
@@ -324,7 +374,7 @@ router.get("/signup", (req, res) => {
 
 
 // Handle signup submission
-router.post("/signup", async (req, res) => {
+router.post("/signup", signupLimiter, async (req, res) => {
     try {
         let {fname, lname, email, password, passwordConf, phone} = req.body
 
@@ -336,11 +386,17 @@ router.post("/signup", async (req, res) => {
         phone = phone && phone.trim() !== "" ? phone.trim() : null;
 
         // Validate Input
-        validateSignupInput(fname, lname, email, password, passwordConf, phone)
+        // Only these checks produce messages shown to the user. They do not depend on
+        // whether the email is already registered.
+        try {
+          validateSignupInput(fname, lname, email, password, passwordConf, phone)
 
-        
-        if (await isPwned(password)) {
-           throw new Error("This password has been found in known data breaches. Please choose a different one.");
+          if (await isPwned(password)) {
+            throw new Error("This password has been found in known data breaches. Please choose a different one.");
+          }
+        } catch (validationError) {
+          validationError.userFacing = true;
+          throw validationError;
         }
 
 
@@ -364,61 +420,33 @@ router.post("/signup", async (req, res) => {
             console.error("Decryption failed for user row during signup:", err.message);
           }
         }
-        if (emailExists) {
-          throw new Error("An account with that email address already exists.");
-        }
-
-        // Hash password
+        // Hash the password whether or not the email is new, so both cases take about
+        // the same time and cannot be told apart by timing.
         const hashedPassword = await hashPassword(password);
 
-        // Generate Slug
-        const baseSlug = slugify(`${fname}-${lname}`, { lower: true });
-        const uniqueSlug = `${baseSlug}-${Date.now()}`;
+        if (!emailExists) {
+          // Generate Slug
+          const baseSlug = slugify(`${fname}-${lname}`, { lower: true });
+          const uniqueSlug = `${baseSlug}-${Date.now()}`;
 
-        // Get encryption key
-        const encrypted = encryptInfo(fname, lname, email, phone, encryptionKey);
+          const encrypted = encryptInfo(fname, lname, email, phone, encryptionKey);
 
+          await db.query(
+              "INSERT INTO users(first_name, last_name, password, email, phone, slug) VALUES($1, $2, $3, $4, $5, $6)",
+              [encrypted.firstname, encrypted.lastname, hashedPassword, encrypted.email, encrypted.phone, uniqueSlug]
+          );
+        }
 
-        // Insert user into database
-        const registerUser = await db.query(
-            "INSERT INTO users(first_name, last_name, password, email, phone, slug) VALUES($1, $2, $3, $4, $5, $6) RETURNING *",
-            [encrypted.firstname, encrypted.lastname, hashedPassword, encrypted.email, encrypted.phone, uniqueSlug]
-        );
-
-
-        const user = registerUser.rows[0]
-
-        const decrypted = decryptInfo({
-          firstname: user.first_name,
-          lastname: user.last_name,
-          email: user.email,
-          phone: user.phone
-        }, encryptionKey);
-
-       // Create a session
-        return req.session.regenerate(err => {   // Stop session fixation
-            if (err) throw err;
-
-            req.session.user = {
-                id: user.user_id,
-                email: decrypted.email,
-                slug: user.slug,
-                firstname: decrypted.firstname,
-                lastname: decrypted.lastname
-            };
-
-            // Block stolen sessions used elsewhere
-            req.session.ua = req.get("User-Agent");
-            req.session.ip = req.ip;
-
-            res.redirect(`/profile/${user.slug}`)
-        });
+        // Account enumeration: a new and an already-registered email get the identical
+        // response, and nobody is logged in here. Signing in still needs the password and
+        // the emailed one-time code, which also proves the email address works.
+        return res.redirect("/login?registered=1");
         
 
     } catch (error) {
         console.error("Error creating user: ", error);
         res.render("signup.ejs", {
-            error: error.message,
+            error: error.userFacing ? error.message : "Something went wrong. Please try again.",
         });
     }
 
@@ -441,9 +469,15 @@ router.get("/forgot-password", (req, res) => {
     res.render("forgot-password.ejs", {error: null, message: null});
 });
 
-router.post("/forgot-password", async (req, res) => {
+router.post("/forgot-password", forgotLimiter, async (req, res) => {
     const {email} = req.body;
+    // Every request takes at least this long, whether or not the email is registered,
+    // so response time cannot be used to find out which emails have accounts.
+    const startedAt = Date.now();
+    const MIN_RESPONSE_MS = 800;
     try {
+        const baseUrl = process.env.APP_BASE_URL;
+        if (!baseUrl) throw new Error("APP_BASE_URL is not configured.");
 
         // Search for user
         const allUsers = await db.query("SELECT * FROM users");
@@ -458,7 +492,7 @@ router.post("/forgot-password", async (req, res) => {
               phone: row.phone
             }, Buffer.from(process.env.ENCRYPTION_KEY, "hex"));
 
-            if (decrypted.email === email.trim()) {
+            if (decrypted.email.trim().toLowerCase() === email.trim().toLowerCase()) {
               matchedUser = { ...row, decrypted };
               break;
             }
@@ -467,32 +501,27 @@ router.post("/forgot-password", async (req, res) => {
           }
         }
 
-        if (!matchedUser){
-          await delay(500)
-          return res.render("forgot-password.ejs", {
-            error: null,
-            message: "If that email address is in our database, we will send you an email to reset your password."
-          });
+        if (matchedUser) {
+          const user = matchedUser;
+
+          // Create token for reset link and Time window
+          const token = crypto.randomBytes(32).toString("hex");
+          const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
+          const expiry = new Date(Date.now() + (1000 * 60 * 60));
+
+          await db.query(
+              "UPDATE users SET reset_token = $1, reset_token_expiry = $2 WHERE user_id = $3",
+              [tokenHash, expiry, user.user_id]
+          );
+
+          const resetLink = `${baseUrl.replace(/\/$/, "")}/reset-password/${token}`;
+          // Not awaited: sending takes a variable amount of time that would reveal that
+          // the account exists. A failed send is only logged.
+          sendPasswordResetEmail(user.decrypted.email, user.decrypted.firstname, resetLink)
+            .catch(err => console.error("Password reset email failed:", err.message));
         }
 
-        const user = matchedUser;
-
-        // Create token for reset link and Time window
-        const token = crypto.randomBytes(32).toString("hex");
-        const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
-        const expiry = new Date(Date.now() + (1000 * 60 * 60));
-
-        await db.query(
-            "UPDATE users SET reset_token = $1, reset_token_expiry = $2 WHERE user_id = $3",
-            [tokenHash, expiry, user.user_id]
-        );
-
-        const baseUrl = process.env.APP_BASE_URL;
-        if (!baseUrl) throw new Error("APP_BASE_URL is not configured.");
-        const resetLink = `${baseUrl.replace(/\/$/, "")}/reset-password/${token}`;
-        await sendPasswordResetEmail(user.decrypted.email, user.decrypted.firstname, resetLink);
-        
-        await delay(500)
+        await delay(Math.max(0, MIN_RESPONSE_MS - (Date.now() - startedAt)));
         res.render("forgot-password.ejs", { 
           error: null,
           message: "If that email address is in our database, we will send you an email to reset your password."
@@ -500,6 +529,7 @@ router.post("/forgot-password", async (req, res) => {
 
     } catch (err) {
         console.error("Forgot password error: ", err);
+        await delay(Math.max(0, MIN_RESPONSE_MS - (Date.now() - startedAt)));
         res.render("forgot-password.ejs", {
           error: "Something went wrong",
           message: null

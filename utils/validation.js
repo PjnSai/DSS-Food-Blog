@@ -63,6 +63,9 @@ export const validateRecipeInput = ({ title, description, prep_time, cook_time, 
     }
 };
 
+// Accepts a YouTube link in any of its common forms, extracts the 11-character video ID
+// and returns only the canonical embed address. Nothing else from the submitted URL
+// (path, query string, fragment) is ever stored or placed in the page.
 export const validateVideoUrl = (value) => {
     if (!value) return "";
     let url;
@@ -72,12 +75,26 @@ export const validateVideoUrl = (value) => {
         throw new Error("Invalid video URL.");
     }
 
+    const host = url.hostname.toLowerCase();
     const allowedHosts = new Set(["www.youtube.com", "youtube.com", "youtu.be"]);
-    if (url.protocol !== "https:" || !allowedHosts.has(url.hostname.toLowerCase())) {
+    if (url.protocol !== "https:" || !allowedHosts.has(host)) {
         throw new Error("Only HTTPS YouTube video URLs are allowed.");
     }
 
-    return url.toString();
+    let id = null;
+    if (host === "youtu.be") {
+        id = url.pathname.slice(1);
+    } else if (url.pathname === "/watch") {
+        id = url.searchParams.get("v");
+    } else {
+        const match = url.pathname.match(/^\/(?:embed|shorts)\/([^/]+)$/);
+        id = match ? match[1] : null;
+    }
+
+    if (!id || !/^[A-Za-z0-9_-]{11}$/.test(id)) {
+        throw new Error("Could not read a YouTube video ID from that URL.");
+    }
+    return `https://www.youtube.com/embed/${id}`;
 };
 
 export const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));

@@ -606,3 +606,8 @@ article li {
     align-items: stretch;
   }
 }
+
+.extra-thumb {
+  max-height: 100px;
+  max-width: 100px;
+}

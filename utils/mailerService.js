@@ -1,4 +1,5 @@
 import nodemailer from "nodemailer";
+import { escapeHTML } from "./sanitize.js";
 
 const transporter = nodemailer.createTransport({
   service: "Gmail",
@@ -11,7 +12,7 @@ const transporter = nodemailer.createTransport({
 // Send a One-Time Password (OTP) email to the user.
 export async function sendOtpEmail(to, firstName, otpCode) {
   const html = `
-    <p>Hello ${firstName},</p>
+    <p>Hello ${escapeHTML(firstName)},</p>
     <p>Your OTP is: <strong>${otpCode}</strong></p>
     <p>This code will expire in 5 minutes.</p>
   `;
@@ -26,7 +27,7 @@ export async function sendOtpEmail(to, firstName, otpCode) {
 // Send a password reset link email to the user.
 export async function sendPasswordResetEmail(to, firstName, resetLink) {
   const html = `
-    <p>Hello ${firstName},</p>
+    <p>Hello ${escapeHTML(firstName)},</p>
     <p>You requested to reset your password. Click the link below to proceed:</p>
     <a href="${resetLink}">${resetLink}</a>
     <p>If you didn’t request this, you can safely ignore this email.</p>

@@ -68,6 +68,20 @@ export async function verifyPassword(input, hash) {
     return bcrypt.compare(input + (process.env.PEPPER || ""), hash);
 }
 
+// The session table must not hold plain-text personal data. The display name is kept
+// in the session encrypted with the same AES-256-GCM key as the user table.
+export function sealDisplayName(firstname, lastname, key) {
+    return encrypt(Buffer.from(JSON.stringify({ firstname, lastname }), "utf8"), key).toString("base64");
+}
+
+export function openDisplayName(sealed, key) {
+    try {
+        return JSON.parse(decrypt(Buffer.from(sealed, "base64"), key).toString("utf8"));
+    } catch {
+        return { firstname: "", lastname: "" };
+    }
+}
+
 // Encrypt user information (returns base64 strings for storage)
 export function encryptInfo(firstname, lastname, email, phone, key) {
     return {

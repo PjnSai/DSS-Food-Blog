@@ -7,7 +7,6 @@ import path from "path";
 import fs from "fs";
 import crypto from "node:crypto";
 import { decryptInfo } from "../utils/crypto.js";
-import { escapeHTML } from "../utils/sanitize.js";
 import { validateRecipeInput, validateVideoUrl } from "../utils/validation.js";
 import { csrfProtection } from "../middleware/csrf.js";
 
@@ -199,17 +198,15 @@ router.post(
       });
       const ingredientsArray = (
         Array.isArray(ingredients) ? ingredients : [ingredients]
-      ).map(escapeHTML);
-      const stepsArray = (Array.isArray(steps) ? steps : [steps]).map(
-        escapeHTML,
       );
+      const stepsArray = (Array.isArray(steps) ? steps : [steps]);
       let tagArray = [];
       if (tags) {
-        tagArray = (Array.isArray(tags) ? tags : [tags]).map(escapeHTML);
+        tagArray = (Array.isArray(tags) ? tags : [tags]);
       }
-      const cleanTitle = escapeHTML(title);
-      const cleanDescription = escapeHTML(description);
-      const cleanVideo = escapeHTML(validateVideoUrl(video));
+      const cleanTitle = title;
+      const cleanDescription = description;
+      const cleanVideo = validateVideoUrl(video);
       const allowComments = allow_comments === "on";
       if (!req.files?.main_image?.length)
         throw new Error("A main image is required.");
@@ -333,17 +330,15 @@ router.post(
 
       const ingredientsArray = (
         Array.isArray(ingredients) ? ingredients : [ingredients]
-      ).map(escapeHTML);
-      const stepsArray = (Array.isArray(steps) ? steps : [steps]).map(
-        escapeHTML,
       );
+      const stepsArray = (Array.isArray(steps) ? steps : [steps]);
       let tagArray = [];
       if (tags) {
-        tagArray = (Array.isArray(tags) ? tags : [tags]).map(escapeHTML);
+        tagArray = (Array.isArray(tags) ? tags : [tags]);
       }
-      const cleanTitle = escapeHTML(title);
-      const cleanDescription = escapeHTML(description);
-      const cleanVideo = escapeHTML(validateVideoUrl(video));
+      const cleanTitle = title;
+      const cleanDescription = description;
+      const cleanVideo = validateVideoUrl(video);
       const allowComments = allow_comments === "on";
       const deleteImagesArray = Array.isArray(delete_images)
         ? delete_images
@@ -438,14 +433,19 @@ router.post("/recipe/:id/delete", ensureAuthenticated, async (req, res) => {
 // Display recipes and allow search of recipes
 router.get("/browse", async (req, res) => {
   try {
-    const searchTerm = req.query.q;
+    // Only a plain string is accepted, trimmed and capped. LIKE wildcards typed by the
+    // user are escaped so they match literally. The value is still passed as a bound
+    // parameter, never concatenated into the SQL.
+    const searchTerm =
+      typeof req.query.q === "string" ? req.query.q.trim().slice(0, 100) : "";
     let result;
 
     if (searchTerm) {
+      const pattern = `%${searchTerm.replace(/[\\%_]/g, "\\$&")}%`;
       result = await db.query(
         `SELECT recipe_id, title, main_image FROM recipes WHERE
-         title ILIKE $1 OR description ILIKE $1 ORDER BY created_at DESC`,
-        [`%${searchTerm}%`],
+         title ILIKE $1 OR description ILIKE $1 ORDER BY created_at DESC LIMIT 50`,
+        [pattern],
       );
     } else {
       result = await db.query(
