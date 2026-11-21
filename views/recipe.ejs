@@ -56,11 +56,13 @@
             </section>
           <% } %>
 
-          <% if (recipe.video_url) { %>
+          <% if (videoEmbed) { %>
             <section class="recipe-section">
               <h2>Video</h2>
               <div class="ratio ratio-16x9">
-                <iframe src="<%= recipe.video_url.replace('watch?v=', 'embed/') %>" title="Recipe video" loading="lazy" allowfullscreen></iframe>
+                <iframe src="<%= videoEmbed %>" title="Recipe video" loading="lazy"
+                        referrerpolicy="strict-origin-when-cross-origin"
+                        allow="encrypted-media; picture-in-picture; fullscreen" allowfullscreen></iframe>
               </div>
             </section>
           <% } %>
@@ -74,6 +76,50 @@
               </form>
             </div>
           <% } %>
+
+          <section class="recipe-section comments" id="comments">
+            <h2>Comments</h2>
+
+            <% if (commentMessage) { %>
+              <p class="msg error"><%= commentMessage %></p>
+            <% } %>
+
+            <% if (comments.length) { %>
+              <ul class="comment-list">
+                <% comments.forEach(c => { %>
+                  <li class="comment">
+                    <p class="comment-meta">
+                      <strong><%= c.author %></strong>
+                      <span><%= new Date(c.createdAt).toLocaleDateString("en-GB") %></span>
+                    </p>
+                    <p class="comment-text"><%= c.text %></p>
+                    <% if (c.canDelete) { %>
+                      <form action="/recipe/<%= recipe.recipe_id %>/comments/<%= c.id %>/delete" method="POST">
+                        <input type="hidden" name="_csrf" value="<%= csrfToken %>">
+                        <button type="submit" class="btn btn-small">Delete comment</button>
+                      </form>
+                    <% } %>
+                  </li>
+                <% }) %>
+              </ul>
+              <%- include("partials/pagination.ejs", { pagination: commentPagination }) %>
+            <% } else { %>
+              <p>No comments yet.</p>
+            <% } %>
+
+            <% if (!recipe.allow_comments) { %>
+              <p>Comments are turned off for this recipe.</p>
+            <% } else if (session.user) { %>
+              <form action="/recipe/<%= recipe.recipe_id %>/comments" method="POST" class="comment-form">
+                <input type="hidden" name="_csrf" value="<%= csrfToken %>">
+                <label for="comment">Add a comment</label>
+                <textarea id="comment" name="comment" rows="3" maxlength="1000" required></textarea>
+                <button type="submit" class="btn">Post comment</button>
+              </form>
+            <% } else { %>
+              <p><a href="/login">Log in</a> to leave a comment.</p>
+            <% } %>
+          </section>
         </div>
       </div>
     </article>

@@ -1,0 +1,7 @@
+<% if (pagination && pagination.totalPages > 1) { %>
+  <nav class="pagination-links" aria-label="Pages">
+    <% if (pagination.prevHref) { %><a class="btn" href="<%= pagination.prevHref %>" rel="prev">&larr; Previous</a><% } %>
+    <span>Page <%= pagination.page %> of <%= pagination.totalPages %></span>
+    <% if (pagination.nextHref) { %><a class="btn" href="<%= pagination.nextHref %>" rel="next">Next &rarr;</a><% } %>
+  </nav>
+<% } %>

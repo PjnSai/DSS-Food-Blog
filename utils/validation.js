@@ -97,4 +97,15 @@ export const validateVideoUrl = (value) => {
     return `https://www.youtube.com/embed/${id}`;
 };
 
+// Comments: plain text only (it is escaped when shown), 1 to 1000 characters.
+export const COMMENT_MAX_LENGTH = 1000;
+export const validateComment = (value) => {
+    if (typeof value !== "string") throw new Error("Invalid comment.");
+    const text = value.replace(/\r\n/g, "\n").trim();
+    if (text.length < 1 || text.length > COMMENT_MAX_LENGTH) {
+        throw new Error(`Comments must be between 1 and ${COMMENT_MAX_LENGTH} characters.`);
+    }
+    return text;
+};
+
 export const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));

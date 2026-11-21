@@ -27,6 +27,7 @@
         </article>
       <% }) %>
     </div>
+    <%- include("partials/pagination.ejs", { pagination: locals.pagination }) %>
   <% } else { %>
     <div class="hero-section">
       <h2>No recipes found</h2>

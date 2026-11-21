@@ -19,10 +19,11 @@ import {
 } from '../utils/crypto.js';
 import { isPwned } from '../utils/checkPwnedPassword.js';
 import { escapeHTML } from '../utils/sanitize.js';
-import { validateSignupInput, isValidPassword, validateVideoUrl } from '../utils/validation.js';
+import { validateSignupInput, isValidPassword, validateVideoUrl, validateComment } from '../utils/validation.js';
 import { csrfProtection } from '../middleware/csrf.js';
 import { createRateLimiter } from '../middleware/rateLimit.js';
 import { logSecurityEvent } from '../utils/securityLog.js';
+import { readPage, pageWindow, buildPagination, MAX_PAGE } from '../utils/pagination.js';
 
 describe('Security Features Tests', function() {
   /********************************************
@@ -459,6 +460,62 @@ describe('Security Features Tests', function() {
     it('should reject YouTube pages that are not a video and malformed IDs', function() {
       expect(() => validateVideoUrl('https://www.youtube.com/redirect?q=https://evil.example')).to.throw();
       expect(() => validateVideoUrl('https://www.youtube.com/watch?v="><script>alert(1)</script>')).to.throw();
+    });
+  });
+
+  describe('Comment validation', function() {
+    it('should accept and trim normal comments', function() {
+      expect(validateComment('  Lovely recipe!  ')).to.equal('Lovely recipe!');
+    });
+
+    it('should keep markup as plain text (it is escaped when shown)', function() {
+      expect(validateComment('<script>alert(1)</script>')).to.equal('<script>alert(1)</script>');
+    });
+
+    it('should reject empty, too long and non-text comments', function() {
+      expect(() => validateComment('   ')).to.throw();
+      expect(() => validateComment('x'.repeat(1001))).to.throw();
+      expect(() => validateComment(['hi'])).to.throw();
+      expect(() => validateComment(undefined)).to.throw();
+    });
+  });
+
+  describe('Pagination', function() {
+    it('should read valid page numbers and default anything else to 1', function() {
+      expect(readPage('3')).to.equal(3);
+      for (const bad of [undefined, '', '0', '-2', 'abc', ['2'], '1e9x']) {
+        expect(readPage(bad)).to.be.within(1, MAX_PAGE);
+      }
+      expect(readPage('0')).to.equal(1);
+      expect(readPage(['2'])).to.equal(1);
+    });
+
+    it('should cap very large page numbers', function() {
+      expect(readPage('999999999')).to.equal(MAX_PAGE);
+    });
+
+    it('should turn a page into LIMIT and OFFSET values', function() {
+      expect(pageWindow(1, 12)).to.deep.equal({ limit: 12, offset: 0 });
+      expect(pageWindow(3, 12)).to.deep.equal({ limit: 12, offset: 24 });
+    });
+
+    it('should build previous/next links and keep other query values', function() {
+      const p = buildPagination({ page: 2, perPage: 10, total: 35, basePath: '/browse', params: { q: 'pie' } });
+      expect(p).to.include({ page: 2, totalPages: 4 });
+      expect(p.prevHref).to.equal('/browse?q=pie');
+      expect(p.nextHref).to.equal('/browse?q=pie&page=3');
+    });
+
+    it('should encode search terms inside the links', function() {
+      const p = buildPagination({ page: 1, perPage: 10, total: 30, basePath: '/browse', params: { q: '"><script>&x=1' } });
+      expect(p.nextHref).to.not.match(/[<>"]/);
+      expect(p.nextHref).to.contain('page=2');
+    });
+
+    it('should not offer links past the last page', function() {
+      const p = buildPagination({ page: 9, perPage: 10, total: 15, basePath: '/browse' });
+      expect(p.page).to.equal(2);
+      expect(p.nextHref).to.equal(null);
     });
   });
 

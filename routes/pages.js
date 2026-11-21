@@ -6,10 +6,11 @@ import multer from "multer";
 import path from "path";
 import fs from "fs";
 import crypto from "node:crypto";
-import { decryptInfo } from "../utils/crypto.js";
-import { validateRecipeInput, validateVideoUrl } from "../utils/validation.js";
+import { decryptInfo, decrypt } from "../utils/crypto.js";
+import { validateRecipeInput, validateVideoUrl, validateComment } from "../utils/validation.js";
 import { csrfProtection } from "../middleware/csrf.js";
 import { createRateLimiter } from "../middleware/rateLimit.js";
+import { readPage, pageWindow, buildPagination } from "../utils/pagination.js";
 
 // Checks if encryption key exists
 if (!process.env.ENCRYPTION_KEY) {
@@ -148,6 +149,17 @@ const router = express.Router();
 // the general limit in index.js.
 const searchLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 60 });
 const writeLimiter = createRateLimiter({ windowMs: 60 * 60 * 1000, max: 30 });
+// Comments: stops one client flooding a recipe with comments.
+const commentLimiter = createRateLimiter({ windowMs: 10 * 60 * 1000, max: 10 });
+
+// Route ids must be plain positive whole numbers. Anything else is "not found" before it
+// reaches the database (instead of a database type error and a 500 page).
+for (const name of ["id", "commentId"]) {
+  router.param(name, (req, res, next, value) => {
+    if (!/^[1-9]\d{0,8}$/.test(value)) return res.status(404).send("Not found");
+    next();
+  });
+}
 
 // Default Route
 router.get("/", async (req, res) => {
@@ -258,7 +270,43 @@ router.post(
   },
 );
 
-// Displays recipe
+// Comment authors' names are encrypted in the users table; only the names on the page
+// being shown are decrypted, and only as "First L.".
+function commentAuthorName(row) {
+  if (!row.first_name) return "Deleted user";
+  try {
+    const first = decrypt(Buffer.from(row.first_name, "base64"), encryptionKey).toString("utf8");
+    const last = decrypt(Buffer.from(row.last_name, "base64"), encryptionKey).toString("utf8");
+    return `${first} ${last.charAt(0)}.`;
+  } catch {
+    return "Unknown user";
+  }
+}
+
+// Fixed messages chosen by a code in the URL, so no user input is reflected into the page.
+const COMMENT_MESSAGES = {
+  invalid: "Comments must be between 1 and 1000 characters.",
+  closed: "Comments are turned off for this recipe.",
+};
+const COMMENTS_PER_PAGE = 10;
+
+// The video link is checked again when the page is shown, so only a canonical YouTube
+// embed address can ever reach the iframe. Links saved by the older code (which were
+// HTML-escaped before saving, or stored as "watch?v=" links) are converted; anything
+// that does not pass is simply not shown.
+function safeVideoEmbed(stored) {
+  if (!stored) return null;
+  const unescaped = String(stored)
+    .replace(/&#x2F;/gi, "/").replace(/&#x27;/gi, "'").replace(/&quot;/g, '"')
+    .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+  try {
+    return validateVideoUrl(unescaped) || null;
+  } catch {
+    return null;
+  }
+}
+
+// Displays recipe with one page of comments
 router.get("/recipe/:id", async (req, res) => {
   try {
     const result = await db.query(
@@ -271,12 +319,109 @@ router.get("/recipe/:id", async (req, res) => {
     }
 
     const recipe = result.rows[0];
-    res.render("recipe.ejs", { recipe });
+
+    const page = readPage(req.query.cpage);
+    const { limit, offset } = pageWindow(page, COMMENTS_PER_PAGE);
+    const count = await db.query(
+      "SELECT COUNT(*) AS total FROM comments WHERE recipe_id = $1",
+      [recipe.recipe_id],
+    );
+    const commentRows = await db.query(
+      `SELECT c.comment_id, c.user_id, c.comment, c.created_at, u.first_name, u.last_name
+       FROM comments c LEFT JOIN users u ON u.user_id = c.user_id
+       WHERE c.recipe_id = $1
+       ORDER BY c.created_at ASC, c.comment_id ASC
+       LIMIT $2 OFFSET $3`,
+      [recipe.recipe_id, limit, offset],
+    );
+
+    const viewerId = req.session.user?.id;
+    const comments = commentRows.rows.map((row) => ({
+      id: row.comment_id,
+      text: row.comment,
+      createdAt: row.created_at,
+      author: commentAuthorName(row),
+      // The comment's author or the recipe's owner may delete it.
+      canDelete: Boolean(viewerId) && (row.user_id === viewerId || recipe.user_id === viewerId),
+    }));
+
+    res.render("recipe.ejs", {
+      recipe,
+      videoEmbed: safeVideoEmbed(recipe.video_url),
+      comments,
+      commentPagination: buildPagination({
+        page, perPage: COMMENTS_PER_PAGE, total: Number(count.rows[0].total),
+        basePath: `/recipe/${recipe.recipe_id}`, pageParam: "cpage", hash: "#comments"
+      }),
+      commentMessage: COMMENT_MESSAGES[req.query.comment] || null,
+    });
   } catch (err) {
     console.error("Error loading recipe:", err);
     res.status(500).send("Server error");
   }
 });
+
+// Add a comment (logged in, CSRF-checked by the shared middleware, rate limited)
+router.post("/recipe/:id/comments", ensureAuthenticated, commentLimiter, async (req, res) => {
+  try {
+    const recipe = await db.query(
+      "SELECT recipe_id, allow_comments FROM recipes WHERE recipe_id = $1",
+      [req.params.id],
+    );
+    if (recipe.rows.length === 0) return res.status(404).send("Recipe not found");
+    if (!recipe.rows[0].allow_comments) {
+      return res.redirect(`/recipe/${req.params.id}?comment=closed#comments`);
+    }
+
+    let text;
+    try {
+      text = validateComment(req.body.comment);
+    } catch {
+      return res.redirect(`/recipe/${req.params.id}?comment=invalid#comments`);
+    }
+
+    await db.query(
+      "INSERT INTO comments (recipe_id, user_id, comment) VALUES ($1, $2, $3)",
+      [req.params.id, req.session.user.id, text],
+    );
+
+    // Go to the last page of comments, where the new one is.
+    const count = await db.query("SELECT COUNT(*) AS total FROM comments WHERE recipe_id = $1", [req.params.id]);
+    const lastPage = buildPagination({
+      page: 1, perPage: COMMENTS_PER_PAGE, total: Number(count.rows[0].total), basePath: "",
+    }).totalPages;
+    const query = lastPage > 1 ? `?cpage=${lastPage}` : "";
+    res.redirect(`/recipe/${req.params.id}${query}#comments`);
+  } catch (err) {
+    console.error("Error adding comment:", err);
+    res.status(500).send("Server error");
+  }
+});
+
+// Delete a comment: only its author or the owner of the recipe. The ownership check is
+// part of the DELETE itself, so there is no gap between checking and deleting.
+router.post(
+  "/recipe/:id/comments/:commentId/delete",
+  ensureAuthenticated,
+  writeLimiter,
+  async (req, res) => {
+    try {
+      const result = await db.query(
+        `DELETE FROM comments c USING recipes r
+         WHERE c.comment_id = $1 AND c.recipe_id = $2 AND r.recipe_id = c.recipe_id
+           AND (c.user_id = $3 OR r.user_id = $3)`,
+        [req.params.commentId, req.params.id, req.session.user.id],
+      );
+      if (result.rowCount === 0) {
+        return res.status(403).send("Not authorized to delete this comment");
+      }
+      res.redirect(`/recipe/${req.params.id}#comments`);
+    } catch (err) {
+      console.error("Error deleting comment:", err);
+      res.status(500).send("Server error");
+    }
+  },
+);
 
 // Edit Recipe if user is authenticated and the owner of said recipe
 router.get("/recipe/:id/edit", ensureAuthenticated, async (req, res) => {
@@ -439,38 +584,46 @@ router.post("/recipe/:id/delete", ensureAuthenticated, writeLimiter, async (req,
   }
 });
 
-// Display recipes and allow search of recipes
+// Display recipes and allow search of recipes, one page at a time
+const RECIPES_PER_PAGE = 12;
 router.get("/browse", searchLimiter, async (req, res) => {
+  // Only a plain string is accepted, trimmed and capped. LIKE wildcards typed by the
+  // user are escaped so they match literally. The value is still passed as a bound
+  // parameter, never concatenated into the SQL.
+  const searchTerm =
+    typeof req.query.q === "string" ? req.query.q.trim().slice(0, 100) : "";
+  const page = readPage(req.query.page);
+  const { limit, offset } = pageWindow(page, RECIPES_PER_PAGE);
   try {
-    // Only a plain string is accepted, trimmed and capped. LIKE wildcards typed by the
-    // user are escaped so they match literally. The value is still passed as a bound
-    // parameter, never concatenated into the SQL.
-    const searchTerm =
-      typeof req.query.q === "string" ? req.query.q.trim().slice(0, 100) : "";
-    let result;
-
+    let where = "";
+    const values = [];
     if (searchTerm) {
-      const pattern = `%${searchTerm.replace(/[\\%_]/g, "\\$&")}%`;
-      result = await db.query(
-        `SELECT recipe_id, title, main_image FROM recipes WHERE
-         title ILIKE $1 OR description ILIKE $1 ORDER BY created_at DESC LIMIT 50`,
-        [pattern],
-      );
-    } else {
-      result = await db.query(
-        `SELECT recipe_id, title, main_image FROM recipes ORDER BY created_at DESC LIMIT 20`,
-      );
+      values.push(`%${searchTerm.replace(/[\\%_]/g, "\\$&")}%`);
+      where = "WHERE title ILIKE $1 OR description ILIKE $1";
     }
+
+    const count = await db.query(`SELECT COUNT(*) AS total FROM recipes ${where}`, values);
+    const result = await db.query(
+      `SELECT recipe_id, title, main_image FROM recipes ${where}
+       ORDER BY created_at DESC, recipe_id DESC
+       LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
+      [...values, limit, offset],
+    );
 
     res.render("browse.ejs", {
       recipes: result.rows,
       searchTerm,
+      pagination: buildPagination({
+        page, perPage: RECIPES_PER_PAGE, total: Number(count.rows[0].total),
+        basePath: "/browse", params: { q: searchTerm }
+      }),
     });
   } catch (err) {
     console.error(err);
     res.render("browse.ejs", {
       recipes: [],
-      searchTerm: "",
+      searchTerm,
+      pagination: null,
       error: "Could not load recipes.",
     });
   }
@@ -509,11 +662,16 @@ router.get(
       encryptionKey,
     );
 
-    let recipes = await db.query(
-      `
-      SELECT recipe_id, title, main_image FROM recipes WHERE
-      user_id = $1`,
+    const page = readPage(req.query.page);
+    const { limit, offset } = pageWindow(page, RECIPES_PER_PAGE);
+    const count = await db.query(
+      "SELECT COUNT(*) AS total FROM recipes WHERE user_id = $1",
       [user.user_id],
+    );
+    const recipes = await db.query(
+      `SELECT recipe_id, title, main_image FROM recipes WHERE user_id = $1
+       ORDER BY created_at DESC, recipe_id DESC LIMIT $2 OFFSET $3`,
+      [user.user_id, limit, offset],
     );
 
     res.render("user-profile.ejs", {
@@ -525,6 +683,10 @@ router.get(
         phone: decrypted.phone,
       },
       recipes: recipes.rows,
+      pagination: buildPagination({
+        page, perPage: RECIPES_PER_PAGE, total: Number(count.rows[0].total),
+        basePath: `/profile/${encodeURIComponent(slug)}`
+      }),
     });
   },
 );
