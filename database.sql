@@ -59,9 +59,8 @@ CREATE TABLE otp_logs (
 );
 
 
--- Security event log: failed logins, lockouts, throttling, password resets, rejected
--- CSRF requests. No emails, passwords or codes are stored. (CREATE ... IF NOT EXISTS so
--- it can also be run on a database that already has the other tables.)
+-- Security event log. No emails, passwords or codes are stored. IF NOT EXISTS so it can also be
+-- run on a database that already has the other tables.
 CREATE TABLE IF NOT EXISTS security_events (
   event_id SERIAL PRIMARY KEY,
   user_id INTEGER REFERENCES users(user_id) ON DELETE SET NULL,

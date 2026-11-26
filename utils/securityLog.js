@@ -1,7 +1,5 @@
-// Security event log (OWASP "logging and monitoring"). Records what happened, who (user id
-// when known), from where (IP, User-Agent) and when. It never stores emails, passwords or
-// codes. Writing an event must never break the request it describes, so any database error
-// is only printed to the server console.
+// Security event log. Stores the event type, user id (if known), IP, User-Agent and time, never
+// emails, passwords or codes. A logging error is only printed, so it cannot break the request.
 export async function logSecurityEvent(db, eventType, req, userId = null) {
   try {
     await db.query(

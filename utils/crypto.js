@@ -11,25 +11,11 @@ const ALGORITHM = {
     // 128 bit auth tag is recommended for GCM
     AUTH_TAG_BYTE_LEN: 16,
     // NIST recommends 96 bits or 12 bytes IV for GCM
-    IV_BYTE_LEN: 12,
-    KEY_BYTE_LEN: 32,
-    // To prevent rainbow table attacks
-    SALT_BYTE_LEN: 16
+    IV_BYTE_LEN: 12
 }
 
 
 const getIV = () => crypto.randomBytes(ALGORITHM.IV_BYTE_LEN);
-export function getRandomKey(){
-    return crypto.randomBytes(ALGORITHM.KEY_BYTE_LEN);
-}
-
-export function getSalt(){
-    return crypto.randomBytes(ALGORITHM.SALT_BYTE_LEN);
-}
-
-export function getKeyPassword(password, salt) {
-    return crypto.scryptSync(password, salt, ALGORITHM.KEY_BYTE_LEN);
-}
 
 export function encrypt(messagetext, key){
     const iv = getIV();
@@ -57,12 +43,9 @@ export function decrypt(ciphertext, key) {
 }
 // ------------------------------------------------------------------------------------------ //
 
-// Password hashing: bcrypt (which adds a random salt to every hash) plus a secret pepper.
-// bcrypt only reads the first 72 bytes of its input, so adding the pepper to the end of a
-// long password would silently drop the pepper. Instead the password is first run through
-// HMAC-SHA-256 keyed with the pepper, which turns any length into a fixed 44 characters,
-// and that value is what bcrypt hashes. New hashes are labelled "v2:"; hashes made before
-// this change have no label and are still checked the old way, so existing accounts work.
+// Password hashing: bcrypt plus a secret pepper. bcrypt ignores everything after 72 bytes, so the
+// password is first run through HMAC-SHA-256 keyed with the pepper and bcrypt hashes that.
+// New hashes start with "v2:"; older hashes are still checked the old way.
 const HASH_VERSION = "v2:";
 
 function prehash(password) {
@@ -81,8 +64,7 @@ export async function verifyPassword(input, hash) {
     return bcrypt.compare(input + (process.env.PEPPER || ""), hash);
 }
 
-// The session table must not hold plain-text personal data. The display name is kept
-// in the session encrypted with the same AES-256-GCM key as the user table.
+// The display name is stored encrypted in the session (same key as the users table).
 export function sealDisplayName(firstname, lastname, key) {
     return encrypt(Buffer.from(JSON.stringify({ firstname, lastname }), "utf8"), key).toString("base64");
 }

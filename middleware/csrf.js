@@ -1,15 +1,19 @@
 import crypto from "node:crypto";
 
-// CSRF protection written for this project (replaces the deprecated "csurf" package).
-// Three layers work together:
-//  1. SameSite=Strict on the session cookie (set in index.js), so browsers do not send
-//     the cookie on cross-site requests at all.
-//  2. A synchroniser token: one random value per session, put in a hidden form field and
-//     required on every state-changing request. A forged page cannot read it.
-//  3. An Origin check: if the browser says the request came from another site, refuse it.
-// An invalid request reaches the shared error handler as EBADCSRFTOKEN (HTTP 403).
+// CSRF protection (our own version, replaces the deprecated csurf package). Three layers: a
+// SameSite=Strict cookie, a per-session token on state-changing requests, and an Origin check.
+// A failed check goes to the error handler as EBADCSRFTOKEN (403).
 
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+
+// Anonymous visitors only get a token on pages with a form, so bots cannot fill the session table.
+const ANONYMOUS_FORM_PAGES = [/^\/login$/, /^\/signup$/, /^\/forgot-password$/, /^\/reset-password\//];
+function needsToken(req) {
+  return Boolean(
+    req.session?.user || req.session?.csrfToken ||
+    (typeof req.path === "string" && ANONYMOUS_FORM_PAGES.some((page) => page.test(req.path)))
+  );
+}
 
 function tokenFor(req) {
   if (!req.session.csrfToken) {
@@ -18,7 +22,7 @@ function tokenFor(req) {
   return req.session.csrfToken;
 }
 
-// Constant-time comparison, so the token cannot be guessed from response timing.
+// Constant-time comparison.
 function sameValue(a, b) {
   const x = Buffer.from(String(a));
   const y = Buffer.from(String(b));
@@ -33,12 +37,12 @@ function rejection(message) {
 }
 
 export function csrfProtection(req, res, next) {
-  // Views call req.csrfToken() to put the token in their forms. It is also put straight
-  // into the view data, so a form re-shown after an upload route still carries it.
+  // Views use req.csrfToken(); it is also set on res.locals for forms shown again after an upload.
   req.csrfToken = () => tokenFor(req);
-  if (res && res.locals) res.locals.csrfToken = tokenFor(req);
+  const safe = SAFE_METHODS.has(req.method);
+  if (res && res.locals) res.locals.csrfToken = !safe || needsToken(req) ? tokenFor(req) : "";
 
-  if (SAFE_METHODS.has(req.method)) return next();
+  if (safe) return next();
 
   const origin = req.get("Origin");
   if (origin) {

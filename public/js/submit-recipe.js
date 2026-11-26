@@ -1,5 +1,4 @@
-// Page behaviour for the recipe form. Kept in a static file (not inline) so the
-// Content-Security-Policy can forbid inline scripts and inline event handlers.
+// Behaviour for the recipe form. Kept in a static file so the CSP can forbid inline scripts.
 document.addEventListener("click", (e) => {
   const el = e.target.closest("[data-action], [data-clear]");
   if (!el) return;
@@ -84,6 +83,22 @@ document.getElementById("recipeForm").addEventListener("submit", function (e) {
   for (let file of extraImages) {
     if (!isValidFile(file)) {
       alert("Extra images must be JPG, PNG, GIF, or WebP only.");
+      e.preventDefault();
+      return;
+    }
+  }
+
+  // Same limits as the server, checked here only to save a wasted upload.
+  const maxBytes = Number(this.dataset.maxBytes);
+  const maxExtra = Number(this.dataset.maxExtra);
+  if (extraImages.length > maxExtra) {
+    alert(`You can add up to ${maxExtra} extra images.`);
+    e.preventDefault();
+    return;
+  }
+  for (const file of [mainImage, ...extraImages]) {
+    if (file && file.size > maxBytes) {
+      alert(`Each image must be ${maxBytes / 1024 / 1024} MB or smaller.`);
       e.preventDefault();
       return;
     }

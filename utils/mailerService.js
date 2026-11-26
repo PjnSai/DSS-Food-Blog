@@ -3,6 +3,10 @@ import { escapeHTML } from "./sanitize.js";
 
 const transporter = nodemailer.createTransport({
   service: "Gmail",
+  // Do not hold a login request open if the mail server is slow.
+  connectionTimeout: 10000,
+  greetingTimeout: 10000,
+  socketTimeout: 15000,
   auth: {
     user: process.env.EMAIL_USER,
     pass: process.env.EMAIL_PASS
@@ -38,9 +42,4 @@ export async function sendPasswordResetEmail(to, firstName, resetLink) {
     subject: "Reset Your Password",
     html
   });
-}
-
-// Send a generic email (for custom usage).
-export async function sendCustomEmail(options) {
-  return transporter.sendMail(options);
 }

@@ -8,7 +8,9 @@
 <form id="recipeForm"
   action="<%= editing ? '/recipe/' + recipe.recipe_id + '/edit' : '/submit-recipe' %>"
   method="POST"
-  enctype="multipart/form-data">
+  enctype="multipart/form-data"
+  data-max-bytes="<%= uploadLimits.maxMb * 1024 * 1024 %>"
+  data-max-extra="<%= uploadLimits.extraImages %>">
   <input type="hidden" name="_csrf" value="<%= csrfToken %>">
 
   <div class="form-section">
@@ -102,6 +104,7 @@
     <label for="extra_images">Additional Images</label>
     <input type="file" id="extra_images" name="extra_images" accept="image/*" multiple>
     <button type="button" data-clear="extra_images">Clear</button>
+    <small>Up to <%= uploadLimits.extraImages %> extra images. Each image must be <%= uploadLimits.maxMb %> MB or smaller.</small>
   </div>
 
   <% if (editing && recipe.extra_images?.length) { %>

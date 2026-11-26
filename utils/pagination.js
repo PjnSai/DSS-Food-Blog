@@ -1,6 +1,5 @@
-// Pagination helpers. Lists are read one page at a time (LIMIT/OFFSET with bound
-// parameters) instead of loading everything, and the page number is clamped so a request
-// such as ?page=99999999 cannot force the database to skip millions of rows.
+// Pagination helpers: pages are read with LIMIT/OFFSET and the page number is capped, so
+// ?page=99999999 cannot make the database skip millions of rows.
 export const MAX_PAGE = 500;
 
 export function readPage(value) {
@@ -13,9 +12,7 @@ export function pageWindow(page, perPage) {
   return { limit: perPage, offset: (page - 1) * perPage };
 }
 
-// Builds the links for the page-links partial. `basePath` is a fixed route and `params`
-// holds the other query values to keep (such as the search term); URLSearchParams encodes
-// them, so user input cannot break out of the link.
+// Builds links for the pagination partial. URLSearchParams encodes the values.
 export function buildPagination({ page, perPage, total, basePath, params = {}, pageParam = "page", hash = "" }) {
   const totalPages = Math.max(1, Math.min(MAX_PAGE, Math.ceil(total / perPage)));
   const current = Math.min(page, totalPages);

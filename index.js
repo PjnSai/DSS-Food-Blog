@@ -6,15 +6,16 @@ import "dotenv/config";
 import session from "express-session";
 import pgSession from "connect-pg-simple";
 import authRoutes from "./routes/auth.js";
-import pageRoutes from "./routes/pages.js";
+import pageRoutes, { UPLOAD_DIR } from "./routes/pages.js";
 import fs from "fs";
 import helmet from "helmet";
 import { validateSession } from "./middleware/sessionIntegrity.js";
 import { csrfProtection } from "./middleware/csrf.js";
 import { openDisplayName } from "./utils/crypto.js";
-import { createRateLimiter } from "./middleware/rateLimit.js";
+import { createRateLimiter, setRateLimitReporter } from "./middleware/rateLimit.js";
 import { RATE_LIMITS, SIZE_LIMITS } from "./config/securityLimits.js";
 import { logSecurityEvent } from "./utils/securityLog.js";
+import { startMaintenance } from "./utils/maintenance.js";
 import { helmetOptions, sessionCookie } from "./config/securityHeaders.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -50,26 +51,27 @@ function requireEnvironment() {
 requireEnvironment();
 
 app.set("view engine", "ejs");
+// Absolute paths, so it works from any folder.
+app.set("views", path.join(__dirname, "views"));
+
+// Log the first rate-limit rejection per client per window.
+setRateLimitReporter((req, name) => logSecurityEvent(db, `rate_limited_${name}`, req, req.session?.user?.id ?? null));
 app.use(express.urlencoded({ extended: true, limit: SIZE_LIMITS.formBody }));
 app.use(helmet(helmetOptions()));
 
-// Denial of service: a per-IP limit on every request, including static files and uploads.
+// Per-IP limit on every request, including static files.
 app.use(createRateLimiter(RATE_LIMITS.allRequests));
 
-// Static files come after Helmet so images and scripts also get the security headers
-// (nosniff stops an uploaded file being treated as a script or page).
-app.use(express.static("public", {
+// After Helmet, so static files get the security headers too (nosniff).
+app.use(express.static(path.join(__dirname, "public"), {
   dotfiles: "ignore",
   index: false
 }));
 
-// Denial of service: a general per-IP limit on every page request. It sits after the
-// static files so loading a page's CSS and images does not use it up. Login, signup,
-// search and recipe writes also have tighter limits of their own.
+// General per-IP limit on page requests. After the static files, so CSS and images do not use it up.
 app.use(createRateLimiter(RATE_LIMITS.global));
 
-// Pages are generated per user, so browsers and proxies must not keep copies. Without
-// this, the Back button after logging out can show a logged-in page from the cache.
+// Do not cache generated pages (the Back button after logout could show a logged-in page).
 app.use((req, res, next) => {
   res.set("Cache-Control", "no-store");
   next();
@@ -82,10 +84,9 @@ if (!fs.existsSync(uploadDir)) {
 
 connectDB();
 
-// Behind a hosting proxy (Render, Heroku, nginx...) the app only sees the proxy's address
-// and thinks the connection is plain HTTP, so Secure cookies and client IPs break. Set
-// TRUST_PROXY to the number of proxies in front of the app (usually 1). Leave it unset on
-// localhost. "true" is refused because it lets any client fake its IP address.
+// Behind a proxy (Render, nginx) the app sees the proxy's address, so Secure cookies and client
+// IPs break. Set TRUST_PROXY to the number of proxies (usually 1). "true" is refused because it
+// lets any client fake its IP.
 if (process.env.TRUST_PROXY) {
   const hops = Number(process.env.TRUST_PROXY);
   if (!Number.isInteger(hops) || hops < 1) {
@@ -100,7 +101,9 @@ app.use(session({
   store: new PgSession({
     pool: db,
     tableName: "session",
-    createTableIfMissing: true
+    createTableIfMissing: true,
+    // Expired sessions are deleted every 15 minutes (the store's default, set here on purpose).
+    pruneSessionInterval: 15 * 60
   }),
   secret: process.env.SESSION_SECRET,
   name: "foodblog.sid",
@@ -124,21 +127,24 @@ app.use((req, res, next) => {
 
 app.use((req, res, next) => {
   res.locals.session = req.session;
-  // Decrypted only for this response; the session store only holds the encrypted name.
-  // Sessions made before the name was encrypted have no name; show none rather than fail.
+  // Decrypted for this response only; the session holds the encrypted name. Old sessions have none.
   res.locals.displayName = req.session.user?.name
     ? openDisplayName(req.session.user.name, Buffer.from(process.env.ENCRYPTION_KEY, "hex"))
     : { firstname: "", lastname: "" };
-  try {
-    res.locals.csrfToken = req.csrfToken();
-  } catch {
-    res.locals.csrfToken = "";
-  }
+  // Usually already set by csrfProtection; the upload routes run it later, after Multer.
+  res.locals.csrfToken ??= "";
+  // Upload limits shown on the recipe form and checked by its script before sending.
+  res.locals.uploadLimits = { maxMb: SIZE_LIMITS.imageBytes / 1024 / 1024, extraImages: SIZE_LIMITS.extraImages };
   next();
 });
 
 app.use("/", pageRoutes);
 app.use("/", authRoutes);
+
+// Anything else is a plain 404 (no stack traces or framework names).
+app.use((req, res) => {
+  res.status(404).send("Not found");
+});
 
 app.use((err, req, res, next) => {
   if (err.code === "EBADCSRFTOKEN") {
@@ -150,6 +156,10 @@ app.use((err, req, res, next) => {
     return res.status(413).send("Request is too large.");
   }
 
+  if (err.type === "entity.parse.failed" || err.status === 400) {
+    return res.status(400).send("Bad request.");
+  }
+
   console.error("Unhandled application error:", err);
   return res.status(500).send("An unexpected server error occurred.");
 });
@@ -158,8 +168,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToP
   const server = app.listen(PORT, () => {
     console.log(`Listening on port ${PORT}`);
   });
-  // Slow-request (Slowloris-style) protection: connections that dribble headers or a body
-  // for too long are closed instead of holding a socket open.
+  // Hourly clean-up of expired codes, old logs and unused upload files. Only when run as the
+  // server, so tests that import the app do not start it.
+  startMaintenance(db, UPLOAD_DIR);
+  // Close connections that send headers or a body too slowly (Slowloris).
   server.headersTimeout = 15 * 1000;
   server.requestTimeout = 60 * 1000;
   server.keepAliveTimeout = 5 * 1000;

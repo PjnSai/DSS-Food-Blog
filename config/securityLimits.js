@@ -1,71 +1,57 @@
-// ============================================================================
-// Security limits: every rate limit, lockout and size limit in one place.
-// Change a number here and it applies everywhere it is used. Values are deliberately
-// strict; loosen them only if real users are being blocked.
-//
-// Sources the values follow:
-//  - NCSC / Cyber Essentials: no more than 10 password guesses in 5 minutes, lock after
-//    no more than 10 failed attempts, and prefer throttling (growing delays) to lockout.
-//  - NIST SP 800-63B-4: must limit failed attempts per account (absolute ceiling 100;
-//    lower limits are allowed) and should avoid letting an attacker lock out the user.
-//  - OWASP ASVS / Authentication Cheat Sheet: soft lockout, growing delays, per-source
-//    rate limiting, and limits on anything that sends email or costs a lot to process.
-//
-// Per-IP limits use an in-memory counter (middleware/rateLimit.js). People behind one
-// shared address (an office or school) share a counter, so these are per network, not
-// per person. Per-account limits are stored in the database.
-// ============================================================================
+// Every rate limit, lockout rule and size limit lives here, so changing a number changes it
+// everywhere. Login limits follow NCSC / Cyber Essentials guidance (10 guesses per 5 minutes,
+// lock after 10 failures, throttle rather than lock). Per-IP counts are kept in memory.
 
 const SECOND = 1000;
 const MINUTE = 60 * SECOND;
 const HOUR = 60 * MINUTE;
 
-// Per-IP request limits: { windowMs, max } = at most `max` requests per `windowMs`.
+// Per-IP limits: at most `max` requests per `windowMs`.
 export const RATE_LIMITS = {
-  // Every request of any kind, including CSS, JS and images (uploaded images can be 5 MB).
-  // A page loads up to about 15 files, so this allows roughly 13 page views a minute.
-  allRequests:    { windowMs: 1 * MINUTE,  max: 200 },
-  // Every page request (on top of allRequests).
-  global:         { windowMs: 1 * MINUTE,  max: 120 },
-  // Password step and one-time-code step of login (both POST /login).
-  // Cyber Essentials: no more than 10 guesses in 5 minutes.
-  login:          { windowMs: 5 * MINUTE,  max: 10 },
-  // Account creation (also calls the breached-password service).
-  signup:         { windowMs: 1 * HOUR,    max: 5 },
-  // Requests a reset email; limited hard because it sends email.
-  forgotPassword: { windowMs: 1 * HOUR,    max: 5 },
-  // Opening a reset link and choosing a new password (breach check + hashing).
-  resetPassword:  { windowMs: 15 * MINUTE, max: 5 },
-  // Browse and search (a database query each time).
-  search:         { windowMs: 1 * MINUTE,  max: 30 },
-  // Create, edit or delete a recipe, delete a comment (uploads up to ~55 MB).
-  recipeWrite:    { windowMs: 1 * HOUR,    max: 10 },
+  // Every request, including CSS, JS and images.
+  allRequests:    { name: "all_requests",    windowMs: 1 * MINUTE,  max: 200 },
+  // Every page request.
+  global:         { name: "global",          windowMs: 1 * MINUTE,  max: 60 },
+  // Both login steps (password and one-time code): 10 per 5 minutes.
+  login:          { name: "login",           windowMs: 5 * MINUTE,  max: 10 },
+  // Signup (also calls the breached-password check).
+  signup:         { name: "signup",          windowMs: 1 * HOUR,    max: 5 },
+  // Reset emails (limited because each one sends an email).
+  forgotPassword: { name: "forgot_password", windowMs: 1 * HOUR,    max: 5 },
+  // Opening a reset link and choosing a new password.
+  resetPassword:  { name: "reset_password",  windowMs: 15 * MINUTE, max: 5 },
+  // Browse and search.
+  search:         { name: "search",          windowMs: 1 * MINUTE,  max: 30 },
+  // Recipe create and edit, shared: both carry image uploads.
+  recipeWrite:    { name: "recipe_write",    windowMs: 1 * HOUR,    max: 10 },
+  // Recipe delete: its own limit, so edits never stop someone deleting their recipe.
+  recipeDelete:   { name: "recipe_delete",   windowMs: 1 * HOUR,    max: 10 },
   // Posting comments.
-  comment:        { windowMs: 10 * MINUTE, max: 5 },
+  comment:        { name: "comment",         windowMs: 10 * MINUTE, max: 5 },
+  // Deleting comments (a recipe owner clearing spam needs more than the recipe-write limit).
+  commentDelete:  { name: "comment_delete",  windowMs: 10 * MINUTE, max: 20 },
 };
-// Covered only by allRequests + global (cheap, or already bounded): the home page (5
-// recipes), recipe pages (one page of comments), profile and edit pages (owner only,
-// paginated), about, login/signup/forgot forms (GET), and logout (limiting it would stop
-// people logging out).
+// Recipe writes and deletes, comments and comment deletes are also limited per account with the same
+// numbers, so changing IP address does not give a logged-in user more.
+// Not limited separately (the two general limits cover them): home page, recipe pages, profile
+// and edit pages, about, the login/signup/forgot forms, and logout.
 
-// Per-account protection (stored in the database, applies whatever the IP address).
+// Per-account limits (stored in the database, whatever the IP address).
 export const ACCOUNT_LIMITS = {
   password: {
     // Wrong passwords allowed before delays start.
     freeAttempts: 3,
-    // Then each attempt must wait 2s, 4s, 8s ... up to the maximum (NCSC: throttling is
-    // preferred, because a hard lock lets anyone lock the real owner out).
+    // After that each attempt waits 2s, 4s, 8s ... up to the maximum.
     firstDelayMs: 2 * SECOND,
     maxDelayMs: 5 * MINUTE,
-    // The failure count is forgotten after this long without a failure.
+    // The failure count resets after this long without a failure.
     resetAfterMs: 2 * HOUR,
   },
   otp: {
     codeLifetimeMs: 5 * MINUTE,
-    // Wrong codes allowed for one login before starting again from the password.
+    // Wrong codes allowed per login before the user must start again.
     attemptsPerLogin: 5,
-    // Wrong codes (correct password already given) before the account is locked until
-    // the password is reset. NCSC / Cyber Essentials: lock after no more than 10.
+    // Wrong codes (password already correct) before the account locks until the password is reset.
     lockAfterFailures: 10,
     lockWindowMs: 24 * HOUR,
     // Resending codes (each one sends an email).
@@ -73,32 +59,59 @@ export const ACCOUNT_LIMITS = {
     resendWindowMs: 15 * MINUTE,
     resendCooldownMs: 60 * SECOND,
   },
+  recipes: {
+    // New recipes per account per 24 hours, counted in the database so a restart does not reset
+    // it. Each recipe can hold about 12 MB of images, so this bounds disk use per account.
+    perDay: 10,
+  },
   passwordReset: {
     linkLifetimeMs: 30 * MINUTE,
-    // At most one reset email per account in this period, whichever IPs ask for it,
-    // so nobody can flood someone's inbox.
+    // One reset email per account in this period, from any IP.
     emailCooldownMs: 5 * MINUTE,
   },
 };
 
-// Every failure response takes at least this long, so timing cannot reveal accounts.
+// Failed responses take at least this long so timing does not reveal accounts.
 export const MIN_RESPONSE_MS = {
   loginFailure: 800,
   forgotPassword: 800,
+  // Signup answers in the same minimum time for a new and an already-registered email.
+  signup: 1000,
 };
 
-// Size limits (denial of service).
+// Size limits.
 export const SIZE_LIMITS = {
   formBody: "100kb",
-  // Recipe form fields: up to 100 ingredients + 100 steps + the other fields.
+  // Recipe form fields: up to 100 ingredients, 100 steps and the other fields.
   formFields: 230,
-  imageBytes: 5 * 1024 * 1024,
-  extraImages: 10,
+  // 2 MB is plenty for a web photo; 1 main and up to 5 extra images per recipe.
+  imageBytes: 2 * 1024 * 1024,
+  extraImages: 5,
   searchTermLength: 100,
+  // Signup field lengths (small, because login decrypts user records).
+  nameLength: 50,
+  emailLength: 254,
+  // Image size is read from the file header and capped, because a tiny file can claim a huge picture.
+  maxImageSide: 12000,
+  maxImagePixels: 50 * 1000 * 1000,
   commentLength: 1000,
+  // Largest single text field in a multipart (recipe) form.
+  fieldBytes: 32 * 1024,
 };
 
 export const PAGE_SIZES = {
   recipes: 12,
   comments: 10,
+};
+
+// Clean-up of old data. NCSC advises keeping important security logs for at least 6 months.
+// Both log windows must stay longer than the lock and resend windows above, which read them.
+export const RETENTION = {
+  securityEventsDays: 180,
+  otpLogsDays: 180,
+  // Uploaded files that no recipe uses (for example after a crash mid-upload) are removed once
+  // they are this old.
+  orphanUploadMs: 24 * HOUR,
+  // How often the clean-up runs.
+  intervalMs: 1 * HOUR,
 };

@@ -8,8 +8,8 @@ export function validateSession(req, res, next) {
     if (req.session.user) {
         // Retrieve session information and compare it with cuuret
         const userAgentChanged = req.session.ua !== req.get("User-Agent");
-        // The IP check can be switched off (SESSION_BIND_IP=false) for users whose address
-        // changes mid-session, such as mobile networks. The User-Agent check always applies.
+        // The IP check can be turned off with SESSION_BIND_IP=false (mobile networks).
+        // The User-Agent check always applies.
         const bindToIp = process.env.SESSION_BIND_IP !== "false";
         const ipChanged = bindToIp && req.session.ip !== req.ip;
         const lastActivity = req.session.lastActivity || now;
