@@ -1,5 +1,7 @@
 // Small in-memory rate limiter: counts requests per client IP in a fixed window and answers 429
 // over the limit. Counts live in this process only, so several servers would need a shared store.
+import { sendErrorPage } from "../utils/errorPage.js";
+
 const MAX_KEYS = 50000;
 
 // Called once per client per window, on its first rejected request, so rejections are logged
@@ -63,7 +65,7 @@ export function createRateLimiter({ name = "unnamed", windowMs, max, message = "
         try { reporter?.(req, name); } catch { /* logging must never break the response */ }
       }
       res.set("Retry-After", String(Math.ceil((entry.resetAt - now) / 1000)));
-      return res.status(429).send(message);
+      return sendErrorPage(res, 429, "Too many requests", message);
     }
     return next();
   };

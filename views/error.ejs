@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <link rel="stylesheet" href="/styles/layout.css">
+    <link rel="stylesheet" href="/styles/content.css">
+    <title><%= title %> - Food Blog</title>
+</head>
+<body>
+<header>
+    <img class="logo" alt="logo" src="/images/Logo-Dark.png">
+    <ul class="nav__links">
+        <li><a href="/">Home</a></li>
+        <li><a href="/browse">Recipes</a></li>
+        <li><a href="/about">About</a></li>
+    </ul>
+</header>
+<main class="container">
+<div class="left"></div>
+<div class="auth-content">
+    <h2><%= title %></h2>
+    <div class="msg warning">
+        <li><%= message %></li>
+    </div>
+    <div class="auth-items">
+        <a class="btn btn-big" href="<%= actionHref %>"><%= actionText %></a>
+    </div>
+</div>
+<div class="right"></div>
+</main>
+
+<%- include("partials/footer.ejs") %>

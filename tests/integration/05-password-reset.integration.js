@@ -39,7 +39,7 @@ describe("Password reset", function () {
     expect(stored).to.not.equal(raw);
     expect(stored).to.have.length(64);
     await db.query("UPDATE users SET reset_token_expiry = NOW() - interval '1 second'");
-    expect((await new Browser(base).get(link)).text).to.equal("Invalid or expired token");
+    expect((await new Browser(base).get(link)).text).to.contain("Invalid or expired token");
   });
 
   it("a reset link lasts the configured time, whatever time zone the server runs in", async function () {

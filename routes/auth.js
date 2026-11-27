@@ -9,6 +9,7 @@ import { isPwned } from "../utils/checkPwnedPassword.js";
 import { encryptInfo, decryptInfo, hashPassword, verifyPassword, sealDisplayName } from "../utils/crypto.js";
 import { logOtpAction } from "../utils/logOtpAction.js";
 import { sendPasswordResetEmail, sendOtpEmail } from "../utils/mailerService.js";
+import { sendErrorPage } from "../utils/errorPage.js";
 import { createRateLimiter } from "../middleware/rateLimit.js";
 import { generateOtp, isOtpFormat } from "../utils/otp.js";
 import { RATE_LIMITS, ACCOUNT_LIMITS, MIN_RESPONSE_MS } from "../config/securityLimits.js";
@@ -217,7 +218,12 @@ router.post("/login", loginLimiter, async (req, res) => {
 
       // Create session
       return req.session.regenerate(err => {
-        if (err) throw err;
+        // A throw here is outside the route's try/catch and would stop the whole server.
+        // If the session store fails, the user starts the login again instead.
+        if (err) {
+          console.error("Login error: session could not be regenerated:", err.message);
+          return res.render("login.ejs", { error: "Something went wrong. Please try again.", step: "credentials", email: null });
+        }
         req.session.user = {
           id: user.user_id,
           slug: user.slug,
@@ -475,10 +481,9 @@ router.post("/signup", signupLimiter, async (req, res) => {
 // Proper Session Invalidation
 router.post("/logout", (req, res) => {   
     req.session.destroy(err => {
-        if (err) {
-            console.error("Logout error: ", err);
-            return res.redirect("/");
-        }
+        if (err) console.error("Logout error: ", err);
+        // Clear the cookie even if the server copy could not be deleted, so this browser is logged out.
+        // A copy left on the server still expires on its own (15 idle minutes, 1 hour at most).
         res.clearCookie("foodblog.sid");
         res.redirect("/login");
     });
@@ -569,7 +574,7 @@ router.get("/reset-password/:token", resetLimiter, async (req, res) => {
     );
 
     if (result.rows.length === 0) {
-        return res.send("Invalid or expired token");
+        return sendErrorPage(res, 400, "Link not valid", "Invalid or expired token. Reset links work once and expire after a short time.", { href: "/forgot-password", text: "Request a new link" });
     }
 
     const user = result.rows[0];

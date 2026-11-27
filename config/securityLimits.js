@@ -99,6 +99,15 @@ export const SIZE_LIMITS = {
   fieldBytes: 32 * 1024,
 };
 
+// Server timeouts: connections that send headers or a body too slowly are closed (Slowloris).
+// requestTimeout must leave time for the largest recipe form (about 12 MB of images) on a slow
+// upload; 2 minutes allows about 1 Mbit/s. keepAliveTimeout closes idle connections between requests.
+export const SERVER_TIMEOUTS = {
+  headersTimeout: 15 * SECOND,
+  requestTimeout: 2 * MINUTE,
+  keepAliveTimeout: 5 * SECOND,
+};
+
 export const PAGE_SIZES = {
   recipes: 12,
   comments: 10,

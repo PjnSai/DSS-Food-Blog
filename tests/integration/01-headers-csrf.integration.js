@@ -25,7 +25,7 @@ describe("Security headers and cookies (clickjacking, XSS, session hijacking)", 
     expect(css.headers.get("x-frame-options")).to.equal("DENY");
     const missing = await new Browser(base).get("/no-such-page");
     expect(missing.status).to.equal(404);
-    expect(missing.text).to.equal("Not found");
+    expect(missing.text).to.contain("Page not found");
     expect(missing.headers.get("x-frame-options")).to.equal("DENY");
   });
 

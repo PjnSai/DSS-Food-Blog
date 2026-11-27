@@ -181,6 +181,8 @@ npm run test:integration
 | Security log and clean-up | `security-log`, `maintenance` | `08-limits-robustness` |
 | Access control (owner-only edit, delete and profile) | `account-limits` | `06-recipes`, `07-comments-search` |
 | Safe startup configuration (secrets, proxy setting) | `startup-config` | |
+| Session fixation and session store failure at login | `robustness` | `03-login` |
+| Slow-request timeouts (Slowloris), runtime dependencies, names in emails | `robustness` | |
 
 ## Known limits
 

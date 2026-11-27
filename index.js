@@ -13,7 +13,8 @@ import { validateSession } from "./middleware/sessionIntegrity.js";
 import { csrfProtection } from "./middleware/csrf.js";
 import { openDisplayName } from "./utils/crypto.js";
 import { createRateLimiter, setRateLimitReporter } from "./middleware/rateLimit.js";
-import { RATE_LIMITS, SIZE_LIMITS } from "./config/securityLimits.js";
+import { sendErrorPage } from "./utils/errorPage.js";
+import { RATE_LIMITS, SIZE_LIMITS, SERVER_TIMEOUTS } from "./config/securityLimits.js";
 import { logSecurityEvent } from "./utils/securityLog.js";
 import { startMaintenance } from "./utils/maintenance.js";
 import { helmetOptions, sessionCookie } from "./config/securityHeaders.js";
@@ -143,25 +144,25 @@ app.use("/", authRoutes);
 
 // Anything else is a plain 404 (no stack traces or framework names).
 app.use((req, res) => {
-  res.status(404).send("Not found");
+  sendErrorPage(res, 404, "Page not found", "We could not find the page you were looking for.");
 });
 
 app.use((err, req, res, next) => {
   if (err.code === "EBADCSRFTOKEN") {
     logSecurityEvent(db, "csrf_rejected", req, req.session?.user?.id ?? null);
-    return res.status(403).send("CSRF token invalid or expired.");
+    return sendErrorPage(res, 403, "Page expired", "This page has expired. Please go back, refresh it and try again.");
   }
 
   if (err.type === "entity.too.large") {
-    return res.status(413).send("Request is too large.");
+    return sendErrorPage(res, 413, "Too large", "That request is too large.");
   }
 
   if (err.type === "entity.parse.failed" || err.status === 400) {
-    return res.status(400).send("Bad request.");
+    return sendErrorPage(res, 400, "Bad request", "That request could not be understood.");
   }
 
   console.error("Unhandled application error:", err);
-  return res.status(500).send("An unexpected server error occurred.");
+  return sendErrorPage(res, 500, "Something went wrong", "An unexpected error occurred. Please try again later.");
 });
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
@@ -172,9 +173,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToP
   // server, so tests that import the app do not start it.
   startMaintenance(db, UPLOAD_DIR);
   // Close connections that send headers or a body too slowly (Slowloris).
-  server.headersTimeout = 15 * 1000;
-  server.requestTimeout = 60 * 1000;
-  server.keepAliveTimeout = 5 * 1000;
+  server.headersTimeout = SERVER_TIMEOUTS.headersTimeout;
+  server.requestTimeout = SERVER_TIMEOUTS.requestTimeout;
+  server.keepAliveTimeout = SERVER_TIMEOUTS.keepAliveTimeout;
 }
 
 export default app;

@@ -14,6 +14,7 @@ import { RATE_LIMITS, ACCOUNT_LIMITS, SIZE_LIMITS, PAGE_SIZES } from "../config/
 import { readPage, pageWindow, buildPagination } from "../utils/pagination.js";
 import { readFileHead, imageDimensions, dimensionsAllowed } from "../utils/imageInfo.js";
 import { fileURLToPath } from "url";
+import { sendErrorPage } from "../utils/errorPage.js";
 
 // Absolute, so it works from any folder.
 export const UPLOAD_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "public", "uploads");
@@ -150,16 +151,16 @@ const uploadAndValidateCsrf = (req, res, next) => {
     if (err) {
       cleanupUploadedFiles(req.files);
       if (err instanceof multer.MulterError && err.code === "LIMIT_FILE_SIZE") {
-        return res.status(413).send(`Image files must be ${SIZE_LIMITS.imageBytes / 1024 / 1024} MB or smaller.`);
+        return sendErrorPage(res, 413, "Too large", `Image files must be ${SIZE_LIMITS.imageBytes / 1024 / 1024} MB or smaller.`, { href: "/browse", text: "Back to recipes" });
       }
-      return res.status(400).send(err.message || "Invalid upload.");
+      return sendErrorPage(res, 400, "Invalid request", err.message || "Invalid upload.", { href: "/browse", text: "Back to recipes" });
     }
 
     try {
       validateAndNormaliseUploadedFiles(req.files);
     } catch (error) {
       cleanupUploadedFiles(req.files);
-      return res.status(400).send(error.message);
+      return sendErrorPage(res, 400, "Invalid request", error.message, { href: "/browse", text: "Back to recipes" });
     }
 
     // If the CSRF check fails, delete the files this request uploaded.
@@ -195,7 +196,7 @@ export async function dailyRecipeQuota(req, res, next) {
       [req.session.user.id],
     );
     if (Number(result.rows[0].n) >= ACCOUNT_LIMITS.recipes.perDay) {
-      return res.status(429).send(`You can add up to ${ACCOUNT_LIMITS.recipes.perDay} recipes a day. Please try again later.`);
+      return sendErrorPage(res, 429, "Limit reached", `You can add up to ${ACCOUNT_LIMITS.recipes.perDay} recipes a day. Please try again later.`, { href: "/browse", text: "Back to recipes" });
     }
     return next();
   } catch (err) {
@@ -206,7 +207,7 @@ export async function dailyRecipeQuota(req, res, next) {
 // Route ids must be plain positive whole numbers; anything else is not found before the database.
 for (const name of ["id", "commentId"]) {
   router.param(name, (req, res, next, value) => {
-    if (!/^[1-9]\d{0,8}$/.test(value)) return res.status(404).send("Not found");
+    if (!/^[1-9]\d{0,8}$/.test(value)) return sendErrorPage(res, 404, "Not found", "Not found", { href: "/browse", text: "Back to recipes" });
     next();
   });
 }
@@ -362,7 +363,7 @@ router.get("/recipe/:id", async (req, res) => {
     );
 
     if (result.rows.length === 0) {
-      return res.status(404).send("Recipe not found");
+      return sendErrorPage(res, 404, "Not found", "Recipe not found", { href: "/browse", text: "Back to recipes" });
     }
 
     const recipe = result.rows[0];
@@ -404,7 +405,7 @@ router.get("/recipe/:id", async (req, res) => {
     });
   } catch (err) {
     console.error("Error loading recipe:", err);
-    res.status(500).send("Server error");
+    sendErrorPage(res, 500, "Something went wrong", "Server error", { href: "/browse", text: "Back to recipes" });
   }
 });
 
@@ -415,7 +416,7 @@ router.post("/recipe/:id/comments", ensureAuthenticated, commentLimiter, account
       "SELECT recipe_id, allow_comments FROM recipes WHERE recipe_id = $1",
       [req.params.id],
     );
-    if (recipe.rows.length === 0) return res.status(404).send("Recipe not found");
+    if (recipe.rows.length === 0) return sendErrorPage(res, 404, "Not found", "Recipe not found", { href: "/browse", text: "Back to recipes" });
     if (!recipe.rows[0].allow_comments) {
       return res.redirect(`/recipe/${req.params.id}?comment=closed#comments`);
     }
@@ -441,7 +442,7 @@ router.post("/recipe/:id/comments", ensureAuthenticated, commentLimiter, account
     res.redirect(`/recipe/${req.params.id}${query}#comments`);
   } catch (err) {
     console.error("Error adding comment:", err);
-    res.status(500).send("Server error");
+    sendErrorPage(res, 500, "Something went wrong", "Server error", { href: "/browse", text: "Back to recipes" });
   }
 });
 
@@ -460,12 +461,12 @@ router.post(
         [req.params.commentId, req.params.id, req.session.user.id],
       );
       if (result.rowCount === 0) {
-        return res.status(403).send("Not authorized to delete this comment");
+        return sendErrorPage(res, 403, "Not allowed", "Not authorized to delete this comment", { href: "/browse", text: "Back to recipes" });
       }
       res.redirect(`/recipe/${req.params.id}#comments`);
     } catch (err) {
       console.error("Error deleting comment:", err);
-      res.status(500).send("Server error");
+      sendErrorPage(res, 500, "Something went wrong", "Server error", { href: "/browse", text: "Back to recipes" });
     }
   },
 );
@@ -480,13 +481,13 @@ router.get("/recipe/:id/edit", ensureAuthenticated, async (req, res) => {
     const recipe = result.rows[0];
 
     if (!recipe || recipe.user_id !== req.session.user.id) {
-      return res.status(403).send("Not authorized to edit this recipe");
+      return sendErrorPage(res, 403, "Not allowed", "Not authorized to edit this recipe", { href: "/browse", text: "Back to recipes" });
     }
 
     res.render("submit.ejs", { recipe, editing: true });
   } catch (err) {
     console.error("Edit GET failed:", err);
-    res.status(500).send("Failed to load edit page");
+    sendErrorPage(res, 500, "Something went wrong", "Failed to load edit page", { href: "/browse", text: "Back to recipes" });
   }
 });
 
@@ -505,7 +506,7 @@ router.post(
       const recipe = result.rows[0];
       if (!recipe || recipe.user_id !== req.session.user.id) {
         cleanupUploadedFiles(req.files);
-        return res.status(403).send("Not authorized");
+        return sendErrorPage(res, 403, "Not allowed", "Not authorized", { href: "/browse", text: "Back to recipes" });
       }
 
       // Input Validation
@@ -563,7 +564,7 @@ router.post(
         allowComments,
       ];
 
-      if (req.files.main_image?.length > 0) {
+      if (req.files?.main_image?.length > 0) {
         updateQuery += `, main_image = $${values.length + 1}`;
         values.push(req.files.main_image[0].filename);
       }
@@ -572,7 +573,7 @@ router.post(
       const filteredImages = currentImages.filter(
         (img) => !deleteImagesArray.includes(img),
       );
-      if (req.files.extra_images?.length > 0) {
+      if (req.files?.extra_images?.length > 0) {
         const newImages = req.files.extra_images.map((f) => f.filename);
         filteredImages.push(...newImages);
       }
@@ -592,7 +593,7 @@ router.post(
       const removedImages = currentImages.filter((img) =>
         deleteImagesArray.includes(img),
       );
-      if (req.files.main_image?.length > 0) removedImages.push(recipe.main_image);
+      if (req.files?.main_image?.length > 0) removedImages.push(recipe.main_image);
       removeImageFiles(removedImages);
       res.redirect(`/recipe/${req.params.id}`);
     } catch (err) {
@@ -623,7 +624,7 @@ router.post("/recipe/:id/delete", ensureAuthenticated, deleteLimiter, accountDel
     const recipe = result.rows[0];
 
     if (!recipe || recipe.user_id !== req.session.user.id) {
-      return res.status(403).send("Not authorized to edit this recipe");
+      return sendErrorPage(res, 403, "Not allowed", "Not authorized to edit this recipe", { href: "/browse", text: "Back to recipes" });
     }
     await db.query(
       "DELETE FROM recipes WHERE recipe_id = $1 AND user_id = $2",
@@ -633,7 +634,7 @@ router.post("/recipe/:id/delete", ensureAuthenticated, deleteLimiter, accountDel
     res.redirect("/browse");
   } catch (err) {
     console.error(err);
-    res.status(500).send("Error deleting recipe");
+    sendErrorPage(res, 500, "Something went wrong", "Error deleting recipe", { href: "/browse", text: "Back to recipes" });
   }
 });
 
@@ -699,7 +700,7 @@ router.get(
     ]);
 
     if (result.rows.length === 0) {
-      return res.status(404).send("User not found");
+      return sendErrorPage(res, 404, "Not found", "User not found", { href: "/browse", text: "Back to recipes" });
     }
 
     const user = result.rows[0];
